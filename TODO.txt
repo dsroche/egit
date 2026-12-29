@@ -24,6 +24,6 @@
 - [x] Clean up `Config` / `LockSync` dataclass (`# TODO refactor and remove this` in `locksync.py`).
 
 ## 6. Implement `egit/egit.py` & Tests
-- [ ] Remove obsolete `egit-old.py` once `egit/egit.py` is updated.
-- [ ] Implement all `egit` commands (`create`, `bootstrap`, `open`, `close`, `push`, `dirty`, `write`, `status`) using `LockSync`.
-- [ ] Add automated tests for `egit` (similar to `test/test-locksync.sh`).
+- [x] Remove obsolete `egit-old.py` once `egit/egit.py` is updated.
+- [x] Implement all `egit` commands (`create`, `bootstrap`, `open`, `close`, `push`, `dirty`, `write`, `status`) using `LockSync`.
+- [x] Add automated tests for `egit` (similar to `test/test-locksync.sh`).

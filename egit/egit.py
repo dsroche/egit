@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import os
 import sys
+import copy
 import json
 import argparse
 import getpass
@@ -195,6 +196,7 @@ def handle_create(args: EgitArgs, config: GlobalConfig) -> None:
 
     evict_passphrase(project_name)
     key_id: str = cache_passphrase(project_name, passphrase)
+    prev_config: GlobalConfig = copy.deepcopy(config)
     paths: ProjectPaths = register_project_in_config(project_name, config, force=args.force)
     local_config: LocalConfig = {"remote_host": remote_host, "remote_path": remote_path}
     locksync: LockSync = get_locksync(paths, local_config, force=args.force)
@@ -238,6 +240,7 @@ def handle_create(args: EgitArgs, config: GlobalConfig) -> None:
             unmount_fuse(paths["working_plain"])
         except Exception:
             pass
+        save_global_config(prev_config)
         evict_passphrase(project_name)
         raise
 
@@ -251,6 +254,7 @@ def handle_bootstrap(args: EgitArgs, config: GlobalConfig) -> None:
     key_id: str = cache_passphrase(project_name, passphrase)
 
     # 2. Register the project in ~/.config/egit/config.json
+    prev_config: GlobalConfig = copy.deepcopy(config)
     paths: ProjectPaths = register_project_in_config(project_name, config, force=args.force)
     local_config: LocalConfig = {"remote_host": remote_host, "remote_path": remote_path}
     locksync: LockSync = get_locksync(paths, local_config, force=args.force)
@@ -280,6 +284,7 @@ def handle_bootstrap(args: EgitArgs, config: GlobalConfig) -> None:
             unmount_fuse(paths["working_plain"])
         except Exception:
             pass
+        save_global_config(prev_config)
         evict_passphrase(project_name)
         raise
 
@@ -992,7 +997,7 @@ def check_remote_status(paths: ProjectPaths) -> None:
     # --- Check SSH Lock ---
     print("  └─ Checking server lock... ", end="", flush=True)
     lock_cmd: list[str] = [
-        "ssh", "-o", "BatchMode=yes", remote_host,
+        "ssh", "-q", "-oBatchMode=yes", remote_host,
         f"cat {shlex.quote(lock_info_path)} 2>/dev/null"
     ]
     try:
