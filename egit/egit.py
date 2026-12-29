@@ -3,12 +3,13 @@ import os
 import sys
 import json
 import argparse
+import getpass
 import shlex
 from pathlib import Path
 from typing import Any, TypedDict, cast
 import subprocess
 
-from .locksync import LocalFolderManager, LocalState
+from .locksync import LocalFolderManager, LocalState, LockSync, LockSyncError
 
 # ==========================================
 # 0. Type Definitions (mypy --strict)
@@ -34,10 +35,15 @@ class ProjectPaths(TypedDict):
     local_config: Path
 
 class EgitArgs(argparse.Namespace):
-    project: str | None
-    force: bool
-    command: str
-    remote: bool
+    project: str | None = None
+    force: bool = False
+    dangerous_force: bool = False
+    command: str = ""
+    remote: bool = False
+
+class EgitError(Exception):
+    """Custom exception for predictable egit errors."""
+    pass
 
 # ==========================================
 # 1. XDG Path Resolution
@@ -101,21 +107,18 @@ def get_project_paths(project_name: str, config_data: GlobalConfig) -> ProjectPa
 
 def load_local_config(config_path: Path) -> LocalConfig:
     if not config_path.exists():
-        print(f"Error: Local config '{config_path}' not found.", file=sys.stderr)
-        sys.exit(1)
+        raise EgitError(f"Local config '{config_path}' not found.")
     try:
         with open(config_path, "r") as f:
             return cast(LocalConfig, json.load(f))
-    except json.JSONDecodeError:
-        print(f"Error: {config_path} is corrupted or not valid JSON.", file=sys.stderr)
-        sys.exit(1)
+    except json.JSONDecodeError as e:
+        raise EgitError(f"{config_path} is corrupted or not valid JSON.") from e
 
 def resolve_single_project(args: EgitArgs, config: GlobalConfig) -> tuple[str, ProjectPaths]:
     """Helper to resolve the target project for commands that require exactly one."""
     project_name: str | None = args.project or config.get("default")
     if not project_name:
-        print("Error: No default project set and no --project specified.", file=sys.stderr)
-        sys.exit(1)
+        raise EgitError("No default project set and no --project specified.")
 
     paths: ProjectPaths = get_project_paths(project_name, config)
     return project_name, paths
@@ -158,16 +161,171 @@ def handle_create(args: EgitArgs, config: GlobalConfig) -> None:
     # TODO: Implement initialization logic
 
 def handle_open(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
-    print(f"Executing: open on {project_name}")
-    # TODO: Implement mount, pull, and read-only staging logic
+    # 1. Ensure passphrase is in keyring and mount working/ R/W if not already mounted
+    key_id, newly_cached = ensure_passphrase_in_keyring(project_name)
+    try:
+        working_state: str = get_mount_state(paths["working_plain"])
+        if working_state == "Mounted (RO)":
+            unmount_fuse(paths["working_plain"])
+            working_state = "Unmounted"
+        if working_state == "Unmounted":
+            mount_gocryptfs(paths["working_cipher"], paths["working_plain"], key_id, readonly=False)
+
+        # 2. Verify staging has no active EDITING or SYNCING lock state (unless -ff)
+        verify_no_active_transaction(paths, dangerous_force=args.dangerous_force)
+
+        # 3. Unmount staging if mounted, then sync latest ciphertext from remote
+        if os.path.ismount(paths["staging_plain"]):
+            unmount_fuse(paths["staging_plain"])
+
+        local_config: LocalConfig = load_local_config(paths["local_config"])
+        locksync: LockSync = get_locksync(paths, local_config, force=args.dangerous_force)
+        locksync.sync()
+
+        # 4. Mount staging/data/ Read-Only (-ro) using cached passphrase
+        mount_gocryptfs(paths["staging_cipher"], paths["staging_plain"], key_id, readonly=True)
+    except Exception:
+        if newly_cached and not os.path.ismount(paths["working_plain"]):
+            evict_passphrase(project_name)
+        raise
+
+    # 5. Fetch upstream refs and attempt fast-forward merge in working/repo
+    git_fetch_and_ff_merge(paths["working_repo"])
+    print(f"Project '{project_name}' is open.")
 
 def handle_close(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
-    print(f"Executing: close on {project_name}")
-    # TODO: Implement safe unmount logic
+    # 1a. Check for active transaction on staging (requires -ff / --dangerous-force)
+    verify_no_active_transaction(paths, dangerous_force=args.dangerous_force)
+
+    # 1b. Check for uncommitted or unpushed Git changes in working/repo (requires -f / --force)
+    if get_mount_state(paths["working_plain"]) != "Unmounted":
+        has_changes, git_state = has_uncommitted_or_unpushed_changes(paths["working_repo"])
+        if has_changes and not args.force:
+            raise EgitError(
+                f"Working repository for '{project_name}' has unsaved changes ({git_state}). "
+                "Use -f / --force to close anyway."
+            )
+
+    # 2. Unmount staging and working via fusermount -u
+    unmount_fuse(paths["staging_plain"])
+    unmount_fuse(paths["working_plain"])
+
+    # 3. Revoke and unlink session passphrase from kernel keyring
+    evict_passphrase(project_name)
+    print(f"Project '{project_name}' is closed.")
 
 # ==========================================
-# 4. FUSE & Filesystem Helpers
+# 4. Keyring, FUSE, LockSync & Git Helpers
 # ==========================================
+def get_keyring_key_name(project_name: str) -> str:
+    return f"egit:{project_name}"
+
+def find_keyring_key(project_name: str) -> str | None:
+    """Searches the user keyring (@u) for the project's key ID."""
+    key_name: str = get_keyring_key_name(project_name)
+    res = subprocess.run(
+        ["keyctl", "search", "@u", "user", key_name],
+        capture_output=True,
+        text=True,
+    )
+    if res.returncode != 0:
+        return None
+    key_id: str = res.stdout.strip()
+    return key_id if key_id else None
+
+def cache_passphrase(project_name: str, passphrase: str) -> str:
+    """Stores the project passphrase in the Linux user keyring (@u) and returns its key ID."""
+    if not passphrase:
+        raise EgitError("Passphrase cannot be empty.")
+    key_name: str = get_keyring_key_name(project_name)
+    try:
+        res = subprocess.run(
+            ["keyctl", "padd", "user", key_name, "@u"],
+            input=passphrase,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as e:
+        raise EgitError(f"Failed to cache passphrase in kernel keyring: {e.stderr.strip()}") from e
+    return res.stdout.strip()
+
+def ensure_passphrase_in_keyring(project_name: str) -> tuple[str, bool]:
+    """Returns (key_id, newly_cached), prompting the user if not already in the keyring."""
+    existing_id: str | None = find_keyring_key(project_name)
+    if existing_id is not None:
+        return existing_id, False
+
+    passphrase: str = getpass.getpass(f"Passphrase for '{project_name}': ")
+    key_id: str = cache_passphrase(project_name, passphrase)
+    return key_id, True
+
+def evict_passphrase(project_name: str) -> None:
+    """Revokes and unlinks the project passphrase from the Linux user keyring (@u)."""
+    key_name: str = get_keyring_key_name(project_name)
+    while True:
+        key_id: str | None = find_keyring_key(project_name)
+        if key_id is None:
+            break
+        subprocess.run(["keyctl", "revoke", key_id], capture_output=True, text=True)
+        unlink_res = subprocess.run(["keyctl", "unlink", key_id, "@u"], capture_output=True, text=True)
+        if unlink_res.returncode != 0:
+            break
+    subprocess.run(["keyctl", "purge", "user", key_name], capture_output=True, text=True)
+
+def mount_gocryptfs(cipher_dir: Path, mount_point: Path, key_id: str, *, readonly: bool = False) -> None:
+    """Mounts a gocryptfs vault by piping the cached passphrase from keyctl."""
+    if not (cipher_dir / "gocryptfs.conf").exists():
+        raise EgitError(f"gocryptfs configuration not found in '{cipher_dir}'.")
+
+    mount_point.mkdir(parents=True, exist_ok=True)
+
+    cmd: list[str] = ["gocryptfs"]
+    if readonly:
+        cmd.append("-ro")
+    cmd.extend([str(cipher_dir), str(mount_point)])
+
+    key_proc = subprocess.Popen(
+        ["keyctl", "print", key_id],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        mount_res = subprocess.run(
+            cmd,
+            stdin=key_proc.stdout,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        if key_proc.stdout is not None:
+            key_proc.stdout.close()
+        key_stderr_bytes: bytes = key_proc.stderr.read() if key_proc.stderr is not None else b""
+        if key_proc.stderr is not None:
+            key_proc.stderr.close()
+        key_rc: int = key_proc.wait()
+
+    if key_rc != 0:
+        err: str = key_stderr_bytes.decode(errors="replace").strip()
+        raise EgitError(f"Failed to read passphrase from kernel keyring (key {key_id}): {err}")
+    if mount_res.returncode != 0:
+        err_msg: str = mount_res.stderr.strip() or mount_res.stdout.strip()
+        raise EgitError(f"Failed to mount '{cipher_dir}' at '{mount_point}': {err_msg}")
+
+def unmount_fuse(mount_point: Path) -> None:
+    """Unmounts a FUSE mountpoint via fusermount -u if currently mounted."""
+    if not os.path.ismount(mount_point):
+        return
+    try:
+        subprocess.run(
+            ["fusermount", "-u", str(mount_point)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as e:
+        raise EgitError(f"Failed to unmount '{mount_point}': {e.stderr.strip()}") from e
+
 def get_mount_state(mount_point: Path) -> str:
     """Returns 'Unmounted', 'Mounted (R/W)', or 'Mounted (RO)'."""
     if not os.path.ismount(mount_point):
@@ -191,11 +349,35 @@ def get_mount_state(mount_point: Path) -> str:
 
     return "Mounted (???)"
 
-def get_lock_state(paths: ProjectPaths) -> str:
+def get_locksync(paths: ProjectPaths, local_config: LocalConfig, *, force: bool = False) -> LockSync:
+    """Creates a LockSync instance for the project's staging directory."""
+    return LockSync(
+        local_dir=paths["staging_locksync"],
+        remote_server=local_config["remote_host"],
+        remote_dir=local_config["remote_path"],
+        force=force,
+    )
+
+def get_lock_state(paths: ProjectPaths) -> LocalState:
     """Reads the locksync state (NONE, SYNCING, EDITING) from the staging directory."""
     mgr = LocalFolderManager(paths["staging_locksync"])
-    state: LocalState = mgr.get_current_state()
-    return str(state)
+    return mgr.get_current_state()
+
+def verify_no_active_transaction(paths: ProjectPaths, *, dangerous_force: bool = False) -> None:
+    """Ensures staging has no active locksync lock and is not mounted R/W unless dangerous_force is set."""
+    lock_state: LocalState = get_lock_state(paths)
+    staging_mount: str = get_mount_state(paths["staging_plain"])
+
+    if lock_state != LocalState.NONE and not dangerous_force:
+        raise EgitError(
+            f"Staging has an active locksync lock ({lock_state}). "
+            "Use -ff / --dangerous-force to override."
+        )
+    if staging_mount == "Mounted (R/W)" and not dangerous_force:
+        raise EgitError(
+            "Staging is currently mounted R/W (active transaction). "
+            "Use -ff / --dangerous-force to override."
+        )
 
 def get_git_state(repo_path: Path) -> str:
     """Inspects working/repo for uncommitted changes and ahead/behind status."""
@@ -222,6 +404,15 @@ def get_git_state(repo_path: Path) -> str:
 
     has_ahead: bool = "ahead " in branch_line
     has_behind: bool = "behind " in branch_line
+    if not has_ahead and "..." not in branch_line:
+        unpushed_res = subprocess.run(
+            ["git", "-C", str(repo_path), "rev-list", "--count", "HEAD", "--not", "--remotes=origin"],
+            capture_output=True,
+            text=True,
+        )
+        if unpushed_res.returncode == 0 and unpushed_res.stdout.strip() not in {"", "0"}:
+            has_ahead = True
+
     if has_ahead and has_behind:
         states.append("Diverged")
     elif has_ahead:
@@ -233,6 +424,42 @@ def get_git_state(repo_path: Path) -> str:
         return "Clean"
     return ", ".join(states)
 
+def has_uncommitted_or_unpushed_changes(repo_path: Path) -> tuple[bool, str]:
+    """Returns (has_unsaved_work, git_state_description) for working/repo."""
+    state: str = get_git_state(repo_path)
+    if state in {"Clean", "Behind"}:
+        return False, state
+    return True, state
+
+def git_fetch_and_ff_merge(repo_path: Path) -> None:
+    """Fetches from origin and attempts a fast-forward merge, warning on divergence."""
+    if not (repo_path / ".git").exists():
+        raise EgitError(f"Git repository not found at '{repo_path}'.")
+
+    try:
+        subprocess.run(
+            ["git", "-C", str(repo_path), "fetch", "--tags", "--prune", "origin"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as e:
+        raise EgitError(f"git fetch failed in '{repo_path}':\n{e.stderr.strip()}") from e
+
+    merge_res = subprocess.run(
+        ["git", "-C", str(repo_path), "merge", "--ff-only"],
+        capture_output=True,
+        text=True,
+    )
+    if merge_res.returncode != 0:
+        err_detail: str = merge_res.stderr.strip() or merge_res.stdout.strip()
+        print(
+            f"Warning: Fast-forward merge could not be completed in '{repo_path}'.\n"
+            f"{err_detail}\n"
+            "Both working and staging mounts are active so you can merge or rebase manually.",
+            file=sys.stderr,
+        )
+
 def check_remote_status(paths: ProjectPaths) -> None:
     """Helper to check remote lock and rsync drift (Requires Working to be mounted)."""
     if not os.path.ismount(paths["working_plain"]):
@@ -241,7 +468,7 @@ def check_remote_status(paths: ProjectPaths) -> None:
 
     try:
         local_config: LocalConfig = load_local_config(paths["local_config"])
-    except SystemExit:
+    except (SystemExit, EgitError):
         print("  └─ Remote: Error reading local config.\n")
         return
 
@@ -308,49 +535,73 @@ def check_remote_status(paths: ProjectPaths) -> None:
 # 5. CLI Entrypoint
 # ==========================================
 def main() -> None:
-    parser = argparse.ArgumentParser(description="egit - Encrypted Git Vault Manager")
+    common_parser = argparse.ArgumentParser(add_help=False)
+    common_parser.add_argument(
+        "-p", "--project", type=str, default=argparse.SUPPRESS,
+        help="Specify project name (overrides default)",
+    )
+    common_parser.add_argument(
+        "-f", "--force", action="store_true", default=argparse.SUPPRESS,
+        help="Force operation, overriding standard local safety checks",
+    )
+    common_parser.add_argument(
+        "-ff", "--dangerous-force", dest="dangerous_force", action="store_true", default=argparse.SUPPRESS,
+        help="Force operation, overriding active lock or transaction checks",
+    )
 
-    parser.add_argument("-p", "--project", type=str, default=None, help="Specify project name (overrides default)")
-    parser.add_argument("-f", "--force", action="store_true", help="Force operation, overriding safety checks")
+    parser = argparse.ArgumentParser(
+        description="egit - Encrypted Git Vault Manager",
+        parents=[common_parser],
+    )
 
     subparsers = parser.add_subparsers(dest="command", required=True, title="Commands")
 
-    cmd_create = subparsers.add_parser("create", help="Create a new encrypted project")
-    cmd_bootstrap = subparsers.add_parser("bootstrap", help="Setup existing project on a new machine")
+    subparsers.add_parser("create", parents=[common_parser], help="Create a new encrypted project")
+    subparsers.add_parser("bootstrap", parents=[common_parser], help="Setup existing project on a new machine")
 
-    cmd_open = subparsers.add_parser("open", help="Mount vaults and pull changes")
-    cmd_close = subparsers.add_parser("close", help="Safely unmount vaults")
+    subparsers.add_parser("open", parents=[common_parser], help="Mount vaults and pull changes")
+    subparsers.add_parser("close", parents=[common_parser], help="Safely unmount vaults")
 
-    cmd_push = subparsers.add_parser("push", help="Safe macro: push local changes to remote")
-    cmd_dirty = subparsers.add_parser("dirty", help="Lock remote, sync down, mount Staging R/W")
-    cmd_write = subparsers.add_parser("write", help="Unmount Staging R/W, sync up, unlock")
+    subparsers.add_parser("push", parents=[common_parser], help="Safe macro: push local changes to remote")
+    subparsers.add_parser("dirty", parents=[common_parser], help="Lock remote, sync down, mount Staging R/W")
+    subparsers.add_parser("write", parents=[common_parser], help="Unmount Staging R/W, sync up, unlock")
 
-    cmd_status = subparsers.add_parser("status", help="Check local mount and transaction states")
+    cmd_status = subparsers.add_parser("status", parents=[common_parser], help="Check local mount and transaction states")
     cmd_status.add_argument("--remote", action="store_true", default=False, help="Check remote lock and drift")
 
     args: EgitArgs = parser.parse_args(namespace=EgitArgs())
+    if args.dangerous_force:
+        args.force = True
+
     config: GlobalConfig = load_global_config()
 
-    # Route to the appropriate handler
-    if args.command == "status":
-        handle_status(args, config)
-    elif args.command == "create":
-        handle_create(args, config)
-    elif args.command == "bootstrap":
-        # handle_bootstrap(args, config)
-        print("Executing: bootstrap")
-    else:
-        project_name, paths = resolve_single_project(args, config)
-        if args.command == "open":
-            handle_open(args, project_name, paths)
-        elif args.command == "close":
-            handle_close(args, project_name, paths)
-        elif args.command == "push":
-            print(f"Executing: push on {project_name}")
-        elif args.command == "dirty":
-            print(f"Executing: dirty on {project_name}")
-        elif args.command == "write":
-            print(f"Executing: write on {project_name}")
+    try:
+        # Route to the appropriate handler
+        if args.command == "status":
+            handle_status(args, config)
+        elif args.command == "create":
+            handle_create(args, config)
+        elif args.command == "bootstrap":
+            # handle_bootstrap(args, config)
+            print("Executing: bootstrap")
+        else:
+            project_name, paths = resolve_single_project(args, config)
+            if args.command == "open":
+                handle_open(args, project_name, paths)
+            elif args.command == "close":
+                handle_close(args, project_name, paths)
+            elif args.command == "push":
+                print(f"Executing: push on {project_name}")
+            elif args.command == "dirty":
+                print(f"Executing: dirty on {project_name}")
+            elif args.command == "write":
+                print(f"Executing: write on {project_name}")
+    except (EgitError, LockSyncError) as e:
+        print(f"Error: {e}", file=sys.stderr)
+        sys.exit(1)
+    except KeyboardInterrupt:
+        print("\n[Cancelled] Operation interrupted by user.", file=sys.stderr)
+        sys.exit(1)
 
 if __name__ == "__main__":
     main()
