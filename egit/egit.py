@@ -441,7 +441,14 @@ def find_keyring_key(project_name: str) -> str | None:
     if res.returncode != 0:
         return None
     key_id: str = res.stdout.strip()
-    return key_id if key_id else None
+    if not key_id:
+        return None
+    subprocess.run(
+        ["keyctl", "setperm", key_id, "0x3f3f0000"],
+        capture_output=True,
+        text=True,
+    )
+    return key_id
 
 def cache_passphrase(project_name: str, passphrase: str) -> str:
     """Stores the project passphrase in the Linux user keyring (@u) and returns its key ID."""
@@ -456,9 +463,16 @@ def cache_passphrase(project_name: str, passphrase: str) -> str:
             text=True,
             check=True,
         )
+        key_id: str = res.stdout.strip()
+        subprocess.run(
+            ["keyctl", "setperm", key_id, "0x3f3f0000"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
     except subprocess.CalledProcessError as e:
         raise EgitError(f"Failed to cache passphrase in kernel keyring: {e.stderr.strip()}") from e
-    return res.stdout.strip()
+    return key_id
 
 def prompt_nonempty(prompt: str) -> str:
     """Prompts the user for a non-empty string."""
