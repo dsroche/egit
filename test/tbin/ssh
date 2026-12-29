@@ -19,4 +19,4 @@ shift
 echo "ABOUT TO EXECUTE SSH CMD $@" >>"$srcdir/../temp/SSH_LOG.txt"
 
 export SSH_CLIENT="my.external.ip"
-exec $@
+exec bash -c "$*"

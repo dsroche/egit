@@ -27,6 +27,7 @@ trap cleanup EXIT
 
 
 python3 -m egit.locksync create "$thome/plain" servername remfold
+python3 -m egit.locksync create --force "$thome/plain" servername remfold
 python3 -m egit.locksync sync "$thome/plain"
 python3 -m egit.locksync edit "$thome/plain"
 echo "contents" >"$thome/plain/data/f0"

@@ -10,7 +10,7 @@ from datetime import datetime, timezone
 from enum import StrEnum
 from pathlib import Path
 from typing import Any, Self
-from dataclasses import dataclass, asdict
+from dataclasses import dataclass
 from functools import cached_property
 
 CONFIG_FILE_NAME = 'locksync.json'
@@ -34,12 +34,6 @@ class LocalState(StrEnum):
 class LockSyncError(Exception):
     """Custom exception for all locksync predictable failures."""
     pass
-
-
-@dataclass
-class Config:
-    remote_server: str
-    remote_dir: str
 
 
 def guess_local_folder() -> Path:
@@ -105,32 +99,27 @@ class LocalFolderManager:
 
 
 class RemoteClient:
-    def __init__(self, config: Config, local_data_path: Path) -> None:
-        self.config = config
+    def __init__(self, remote_server: str, remote_dir: str, local_data_path: Path) -> None:
+        self.remote_server = remote_server
+        self.remote_dir = remote_dir
         self.local_data_path = local_data_path
-        self.remote_data_path = f"{config.remote_dir}/data"
-        self.remote_lock_path = f"{config.remote_dir}/lock"
+        self.remote_data_path = f"{remote_dir}/data"
+        self.remote_lock_path = f"{remote_dir}/lock"
         self.remote_info_path = f"{self.remote_lock_path}/info.txt"
 
     def run_ssh(self, cmd: str) -> subprocess.CompletedProcess[str]:
         try:
-            return subprocess.run(["ssh", '-q', self.config.remote_server, cmd], check=True, capture_output=True, text=True)
+            return subprocess.run(["ssh", '-q', self.remote_server, cmd], check=True, capture_output=True, text=True)
         except subprocess.CalledProcessError as e:
             raise LockSyncError(f"SSH command failed.\nCommand: {cmd}\nStdout: {e.stdout}\nStderr: {e.stderr}")
 
     def run_ssh_nocheck(self, cmd: str) -> subprocess.CompletedProcess[str]:
-        return subprocess.run(["ssh", '-q', self.config.remote_server, cmd], capture_output=True, text=True)
-
-    def write_lock_info(self, local_lock_file: Path) -> None:
-        try:
-            subprocess.run(["scp", '-q', f"{local_lock_file}", f"{self.config.remote_server}:{shlex.quote(self.remote_info_path)}"], check=True, capture_output=True, text=True)
-        except subprocess.CalledProcessError as e:
-            raise LockSyncError(f"SCP error when trying to write lock info to {self.remote_info_path}.\nStdout: {e.stdout}\nStderr: {e.stderr}")
+        return subprocess.run(["ssh", '-q', self.remote_server, cmd], capture_output=True, text=True)
 
     def run_rsync(self, direction: Direction) -> None:
         # Trailing slashes are critical in rsync to sync directory contents rather than the directory itself.
         local = f"{self.local_data_path}/"
-        remote = f"{self.config.remote_server}:{self.remote_data_path}/"
+        remote = f"{self.remote_server}:{self.remote_data_path}/"
 
         cmd = ["rsync", "-avz", "-s", "--delete"]
         if direction == Direction.UP:
@@ -145,15 +134,15 @@ class RemoteClient:
             raise LockSyncError(f"Rsync failed.\nStdout: {e.stdout}\nStderr: {e.stderr}")
 
     def remote_dir_exists(self) -> bool:
-        res = self.run_ssh_nocheck(f"[ -d {shlex.quote(self.config.remote_dir)} ]")
+        res = self.run_ssh_nocheck(f"[ -d {shlex.quote(self.remote_dir)} ]")
         return res.returncode == 0
 
     def initialize_remote(self, force: bool) -> None:
         if force:
-            self.run_ssh(f"p {shlex.quote(self.config.remote_dir)} {shlex.quote(self.remote_data_path)}")
+            self.run_ssh(f"mkdir -p {shlex.quote(self.remote_dir)} {shlex.quote(self.remote_data_path)}")
         else:
             # Without -p, this inherently fails if the directory already exists or parents are missing
-            self.run_ssh(f"mkdir {shlex.quote(self.config.remote_dir)} {shlex.quote(self.remote_data_path)}")
+            self.run_ssh(f"mkdir {shlex.quote(self.remote_dir)} {shlex.quote(self.remote_data_path)}")
 
 @dataclass
 class LockContext:
@@ -171,65 +160,61 @@ class LockManager:
         self.local_mgr = local_mgr
         self.remote = remote_client
 
-    def _get_local_ip(self) -> str:
-        # Ask the SSH server what IP it sees us connecting from
-        res = self.remote.run_ssh_nocheck("echo $SSH_CLIENT")
-        parts = res.stdout.split()
-        if parts:
-            return parts[0]
-        return "unknown"
-
-    def _generate_info(self, lock_type: LockType) -> dict[str, Any]:
-        return {
-            "lock_type": lock_type,
-            "hostname": socket.gethostname(),
-            "ip": self._get_local_ip(),
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-
     def acquire(self, lock_type: LockType, force: bool = False) -> LockContext:
         current_state = self.local_mgr.get_current_state()
         if current_state != LocalState.NONE and not force:
             raise LockSyncError(f"Local state indicates lock exists ({current_state}). Use --force to override.")
 
-        if force:
-            self.remote.run_ssh_nocheck(f"rm -rf {shlex.quote(self.remote.remote_lock_path)}")
+        q_lock = shlex.quote(self.remote.remote_lock_path)
+        q_info = shlex.quote(self.remote.remote_info_path)
+        rm_cmd = f"rm -rf {q_lock}; " if force else ""
 
-        # Atomic lock via mkdir
-        res = self.remote.run_ssh_nocheck(f"mkdir {shlex.quote(self.remote.remote_lock_path)}")
+        template = (
+            json.dumps(
+                {
+                    "lock_type": str(lock_type),
+                    "hostname": socket.gethostname(),
+                    "ip": "__IP__",
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                },
+                indent=4,
+            )
+            .replace("%", "%%")
+            .replace('"__IP__"', '"%s"')
+        )
+        q_template = shlex.quote(template + "\n")
+
+        # Single atomic SSH call: mkdir lock, detect client IP, write info.txt, and echo JSON
+        cmd = (
+            f"{rm_cmd}"
+            f"if mkdir {q_lock} 2>/dev/null; then "
+            f'ip="${{SSH_CLIENT%% *}}"; [ -n "$ip" ] || ip="unknown"; '
+            f'printf {q_template} "$ip" | tee {q_info}; '
+            f"else "
+            f"cat {q_info} 2>/dev/null || true; exit 1; "
+            f"fi"
+        )
+
+        res = self.remote.run_ssh_nocheck(cmd)
         if res.returncode != 0:
-            info_res = self.remote.run_ssh_nocheck(f"cat {shlex.quote(self.remote.remote_info_path)}")
             msg = "Remote lock already held!"
-            if info_res.returncode == 0:
-                msg += f"\n\n--- Remote Lock Info ---\n{info_res.stdout}\n------------------------"
+            remote_info_str = res.stdout.strip()
+            if remote_info_str:
+                msg += f"\n\n--- Remote Lock Info ---\n{remote_info_str}\n------------------------"
             else:
                 msg += "\nCould not read remote info.txt (might be transitioning)."
             raise LockSyncError(msg)
 
-        info = self._generate_info(lock_type)
-        target_state = LocalState.EDITING if lock_type == LockType.RW else LocalState.SYNCING
-        target_file = self.local_mgr.write_state_file(target_state, info)
-
         try:
-            self.remote.write_lock_info(target_file)
-        except LockSyncError:
+            info = json.loads(res.stdout)
+            target_state = LocalState.EDITING if lock_type == LockType.RW else LocalState.SYNCING
+            self.local_mgr.write_state_file(target_state, info)
+        except Exception as e:
             self.local_mgr.clear_state_files()
-            self.remote.run_ssh_nocheck(f"rm -rf {shlex.quote(self.remote.remote_lock_path)}")
-            raise
+            self.remote.run_ssh_nocheck(f"rm -rf {q_lock}")
+            raise LockSyncError(f"Failed to record lock state: {e}") from e
 
         return LockContext(self, lock_type)
-
-    def upgrade(self) -> None:
-        self.verify_lock(LockType.RO)
-
-        info = self._generate_info(LockType.RW)
-        target_file = self.local_mgr.write_state_file(LocalState.EDITING, info)
-
-        try:
-            self.remote.write_lock_info(target_file)
-        except LockSyncError:
-            self.local_mgr.clear_state_files()
-            raise
 
     def verify_lock(self, lock_type: LockType) -> None:
         current_state = self.local_mgr.get_current_state()
@@ -277,18 +262,13 @@ class LockSync:
     remote_dir: str
     force: bool = False
 
-    # TODO refactor and remove this
-    @cached_property
-    def config(self) -> Config:
-        return Config(remote_server = self.remote_server, remote_dir = self.remote_dir)
-
     @cached_property
     def local_mgr(self) -> LocalFolderManager:
         return LocalFolderManager(self.local_dir)
 
     @cached_property
     def remote(self) -> RemoteClient:
-        return RemoteClient(self.config, self.local_mgr.data_path)
+        return RemoteClient(self.remote_server, self.remote_dir, self.local_mgr.data_path)
 
     @cached_property
     def lock_mgr(self) -> LockManager:
@@ -324,7 +304,11 @@ class LockSync:
         if not self.force and config_loc.exists():
             raise LockSyncError(f"Config already exists at {config_loc}. Use --force to overwrite.")
         with config_loc.open('w') as f:
-            json.dump(asdict(self.config), f, indent=4)
+            json.dump(
+                {"remote_server": self.remote_server, "remote_dir": self.remote_dir},
+                f,
+                indent=4,
+            )
 
     def create(self) -> None:
         self.local_mgr.initialize(self.force)
@@ -358,17 +342,16 @@ class LockSync:
         print("Successfully downloaded latest data.")
 
     def edit(self) -> None:
-        self.lock_mgr.acquire(LockType.RO, self.force)
+        self.lock_mgr.acquire(LockType.RW, self.force)
         self.local_mgr.set_permissions(writable=True)
 
         try:
             self.remote.run_rsync(Direction.DOWN)
         except BaseException:
-            # If rsync fails during lock acquisition, halt in an intermediate state
-            self.lock_mgr.release(LockType.RO)
+            # If rsync fails during lock acquisition, release lock and restore read-only state
+            self.lock_mgr.release(LockType.RW)
             raise
 
-        self.lock_mgr.upgrade()
         print("Successfully locked for editing. You may now modify files in data/.")
 
     def save(self) -> None:
@@ -422,7 +405,7 @@ def main() -> None:
         if cfile.exists():
             orch = LockSync.from_config_file(cfile)
         else:
-            print(f"ERROR: no config file found at cfile", file=sys.stdout)
+            print(f"ERROR: no config file found at {cfile}", file=sys.stdout)
             sys.exit(1)
 
     orch.force = args.force

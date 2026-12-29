@@ -159,9 +159,8 @@ If `local_folder` is omitted on `sync`, `edit`, or `save`, `locksync` searches t
   1. Acquires a `"read-only"` lock (`SYNCING`).
   2. Sets `chmod -R u+w data/`, `rsync`s `<remote_dir>/data/` down to local `data/`, and releases the lock (restoring `chmod -R a-w data/` and deleting `SYNCING`).
 * **`locksync edit [local_folder]`**
-  1. Acquires a `"read-only"` lock (`SYNCING`), sets `chmod -R u+w data/`, and `rsync`s `<remote_dir>/data/` down to local `data/` so you start with the latest upstream files.
-  2. Verifies the remote lock is still yours, then **upgrades** it in place to `"read-write"`: replaces local `SYNCING` with `EDITING` and overwrites remote `lock/info.txt`.
-  3. Leaves `data/` writable (`u+w`) and the remote lock held so you can modify files in `data/`.
+  1. Acquires a `"read-write"` lock (`EDITING`), sets `chmod -R u+w data/`, and `rsync`s `<remote_dir>/data/` down to local `data/` so you start with the latest upstream files (releasing the lock if the download fails).
+  2. Leaves `data/` writable (`u+w`) and the remote lock held so you can modify files in `data/`.
 * **`locksync save [local_folder]`**
   1. Verifies local `EDITING` matches remote `<remote_dir>/lock/info.txt` (halting if another machine broke your lock).
   2. Runs `rsync -avz -s --delete <local_folder>/data/ <remote_server>:<remote_dir>/data/`.
@@ -180,7 +179,7 @@ Inspects local mount, lock, and Git states without touching the network by defau
   * `STAGING`: `Unmounted`, `Mounted (RO)`, or `Mounted (R/W)`
   * `LOCK`: `NONE`, `SYNCING`, or `EDITING` (read directly from `staging/` on disk, so it is always visible even when `working` is unmounted)
   * `GIT`: When `working` is mounted, inspects `working/repo` and reports `Clean`, `Uncommitted`, `Unpushed`, `Behind`, or `Diverged` (`-` when `working` is unmounted)
-* **With `--remote`:** Connects via SSH (requires `working` to be mounted so `egit.json` is readable) to inspect `<remote_path>/lock/info.txt` and runs `rsync -ani -s --delete` between `<remote_host>:<remote_path>/data/` and local `staging/data/` to detect ciphertext drift.
+* **With `--remote`:** Connects via SSH (requires `working` to be mounted so `egit.json` is readable) to inspect `<remote_path>/lock/info.txt` and runs `rsync -ani --no-perms -s --delete` between `<remote_host>:<remote_path>/data/` and local `staging/data/` to detect ciphertext drift.
 
 ### `egit create -p <project>`
 Initializes a brand-new encrypted project from scratch and leaves it open.

@@ -16,12 +16,12 @@
 - [x] When `working` is mounted, also check and display Git status for `working/repo` (clean, uncommitted changes, unpushed commits).
 - [x] Update `check_remote_status` (`--remote`) to match `locksync`'s remote layout (`<remote_path>/lock/info.txt` and `<remote_path>/data/`).
 
-## 5. `locksync` Fixes & Simplifications
-- [ ] Fix typo in `RemoteClient.initialize_remote(force=True)`: `p` -> `mkdir -p`.
-- [ ] Consider combining remote `mkdir` lock creation, IP detection, and writing `lock/info.txt` into fewer SSH calls (and potentially eliminating `scp`).
-- [ ] Consider whether `LockManager.upgrade()` is needed during `edit()`, or if `edit()` can acquire ` RW` / clean up on failure.
-- [ ] Review `chmod -R u+w` / `a-w` behavior with `rsync` permissions (`0444` git objects vs. writable files).
-- [ ] Clean up `Config` / `LockSync` dataclass (`# TODO refactor and remove this` in `locksync.py`).
+## 5. `locksync` Fixes & Simplifications [DONE]
+- [x] Fix typo in `RemoteClient.initialize_remote(force=True)`: `p` -> `mkdir -p`.
+- [x] Combine remote `mkdir` lock creation, IP detection, and writing `lock/info.txt` into a single SSH call (eliminating `scp`).
+- [x] Acquire `RW` directly during `edit()` and clean up on failure (removing `LockManager.upgrade()`).
+- [x] Review `chmod -R u+w` / `a-w` behavior with `rsync` permissions (added `--no-perms` to `egit status --remote` drift check).
+- [x] Clean up `Config` / `LockSync` dataclass (`# TODO refactor and remove this` in `locksync.py`).
 
 ## 6. Implement `egit/egit.py` & Tests
 - [ ] Remove obsolete `egit-old.py` once `egit/egit.py` is updated.
