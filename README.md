@@ -9,6 +9,79 @@ The remote SSH server only ever sees `gocryptfs` ciphertext and a `locksync` loc
 
 ---
 
+## Quick Start
+
+### 1. Prerequisites & Installation
+
+Ensure the required system tools are installed (e.g., on Debian/Ubuntu):
+
+```bash
+sudo apt install git gocryptfs fuse3 keyutils rsync openssh-client python3-pip pipx
+```
+
+Install `egit` and `locksync` from the repository root:
+
+```bash
+pipx install .
+# Or with pip:
+pip install --user .
+```
+
+### 2. Basic `egit` Workflow
+
+```bash
+# 1. Create a new encrypted project (sets it as default and mounts it)
+egit create -p notes user@server.example.com /var/git/notes
+
+# 2. Work inside the decrypted Git repository in RAM ($XDG_RUNTIME_DIR)
+cd "/run/user/$(id -u)/egit/notes/working/repo"
+echo "# My Secret Notes" > README.md
+git add README.md
+git commit -m "Add README"
+
+# 3. Push committed changes through staging to the remote server
+egit push
+
+# 4. Check local mount/git status (add --remote to check server lock & drift)
+egit status
+egit status --remote
+
+# 5. Unmount vaults and evict the passphrase from the kernel keyring when done
+cd ~
+egit close
+```
+
+**Resume work later or set up a second machine:**
+
+```bash
+# On the same machine: mount vaults, sync from remote, and fast-forward
+egit open
+
+# On a second machine: clone an existing remote project
+egit bootstrap -p notes user@server.example.com /var/git/notes
+```
+
+### 3. Standalone `locksync` Usage
+
+You can also use `locksync` directly to synchronize any folder with strict remote locking:
+
+```bash
+# Initialize a new synced folder (or use 'locksync add' on a second machine)
+locksync create ~/syncfolder user@server.example.com /var/sync/folder
+
+# Lock remote and make ~/syncfolder/data writable
+locksync edit ~/syncfolder
+echo "hello" > ~/syncfolder/data/hello.txt
+
+# Upload changes, release the remote lock, and restore read-only permissions
+locksync save ~/syncfolder
+
+# Pull latest changes read-only from another machine
+locksync sync ~/syncfolder
+```
+
+---
+
 ## Goals & Design Principles
 
 * **Zero plaintext on the remote server:** The remote host acts strictly as a storage target for `rsync` and atomic directory locks over SSH.
