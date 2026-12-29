@@ -9,7 +9,7 @@ from pathlib import Path
 from typing import Any, TypedDict, cast
 import subprocess
 
-from .locksync import LocalFolderManager, LocalState, LockSync, LockSyncError
+from .locksync import LocalFolderManager, LocalState, LockSync, LockSyncError, LockType
 
 # ==========================================
 # 0. Type Definitions (mypy --strict)
@@ -214,6 +214,86 @@ def handle_close(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None
     evict_passphrase(project_name)
     print(f"Project '{project_name}' is closed.")
 
+def handle_dirty(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
+    # 1. Verify working is mounted so egit.json is accessible and no transaction is active
+    ensure_working_mounted(project_name, paths)
+    verify_no_active_transaction(paths, dangerous_force=args.dangerous_force)
+
+    key_id, _ = ensure_passphrase_in_keyring(project_name)
+    local_config: LocalConfig = load_local_config(paths["local_config"])
+    locksync: LockSync = get_locksync(paths, local_config, force=args.dangerous_force)
+
+    # 2. Unmount staging if currently mounted (e.g. RO) before modifying ciphertext
+    was_staging_mounted: bool = os.path.ismount(paths["staging_plain"])
+    if was_staging_mounted:
+        unmount_fuse(paths["staging_plain"])
+
+    # 3. Acquire remote RW lock, sync upstream ciphertext down, and make staging/data u+w
+    try:
+        locksync.edit()
+    except Exception:
+        if (
+            was_staging_mounted
+            and get_lock_state(paths) == LocalState.NONE
+            and not os.path.ismount(paths["staging_plain"])
+        ):
+            try:
+                mount_gocryptfs(paths["staging_cipher"], paths["staging_plain"], key_id, readonly=True)
+            except Exception:
+                pass
+        raise
+
+    # 4. Mount staging/data/ R/W using cached passphrase
+    try:
+        mount_gocryptfs(paths["staging_cipher"], paths["staging_plain"], key_id, readonly=False)
+    except Exception:
+        locksync.lock_mgr.release(LockType.RW)
+        raise
+
+    print(f"Staging for '{project_name}' is locked (EDITING) and mounted R/W.")
+
+def handle_write(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
+    # 1. Verify working is mounted and staging has an active EDITING lock
+    ensure_working_mounted(project_name, paths)
+    lock_state: LocalState = get_lock_state(paths)
+    if lock_state != LocalState.EDITING:
+        raise EgitError(
+            f"Staging for '{project_name}' is not in EDITING state (current lock state: {lock_state})."
+        )
+
+    key_id, _ = ensure_passphrase_in_keyring(project_name)
+    local_config: LocalConfig = load_local_config(paths["local_config"])
+    locksync: LockSync = get_locksync(paths, local_config, force=args.dangerous_force)
+
+    # 2. Unmount staging R/W to flush all FUSE writes to disk before rsyncing
+    unmount_fuse(paths["staging_plain"])
+
+    # 3. Upload staging/data/ ciphertext to remote, release lock, and set a-w
+    locksync.save()
+
+    # 4. Remount staging/data/ Read-Only (-ro)
+    mount_gocryptfs(paths["staging_cipher"], paths["staging_plain"], key_id, readonly=True)
+    print(f"Staging for '{project_name}' is synced, unlocked, and remounted RO.")
+
+def handle_push(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
+    # 1. Verify working is mounted and working/repo has commits ready to push
+    ensure_working_mounted(project_name, paths)
+    if not has_unpushed_commits(paths["working_repo"]) and not args.force:
+        raise EgitError(
+            f"Working repository for '{project_name}' has no unpushed commits. "
+            "Commit your changes first, or use -f / --force to push anyway."
+        )
+
+    # 2. Prep (dirty): unmount staging RO, lock & sync down via locksync.edit(), mount staging R/W
+    handle_dirty(args, project_name, paths)
+
+    # 3. Git Push: push from working/repo to staging (halts with lock & R/W mount intact on failure)
+    git_push_to_staging(paths["working_repo"])
+
+    # 4. Finalize (write): unmount staging R/W, sync up & unlock via locksync.save(), remount RO
+    handle_write(args, project_name, paths)
+    print(f"Successfully pushed '{project_name}'.")
+
 # ==========================================
 # 4. Keyring, FUSE, LockSync & Git Helpers
 # ==========================================
@@ -363,6 +443,20 @@ def get_lock_state(paths: ProjectPaths) -> LocalState:
     mgr = LocalFolderManager(paths["staging_locksync"])
     return mgr.get_current_state()
 
+def ensure_working_mounted(project_name: str, paths: ProjectPaths) -> None:
+    """Ensures the project's working directory is mounted R/W."""
+    state: str = get_mount_state(paths["working_plain"])
+    if state == "Unmounted":
+        raise EgitError(
+            f"Project '{project_name}' is not open (working directory is unmounted). "
+            "Run 'egit open' first."
+        )
+    if state == "Mounted (RO)":
+        raise EgitError(
+            f"Working directory for '{project_name}' is mounted read-only. "
+            "Run 'egit open' to remount it R/W."
+        )
+
 def verify_no_active_transaction(paths: ProjectPaths, *, dangerous_force: bool = False) -> None:
     """Ensures staging has no active locksync lock and is not mounted R/W unless dangerous_force is set."""
     lock_state: LocalState = get_lock_state(paths)
@@ -430,6 +524,71 @@ def has_uncommitted_or_unpushed_changes(repo_path: Path) -> tuple[bool, str]:
     if state in {"Clean", "Behind"}:
         return False, state
     return True, state
+
+def has_unpushed_commits(repo_path: Path) -> bool:
+    """Checks whether working/repo has local commits ready to be pushed to origin."""
+    if not (repo_path / ".git").exists():
+        raise EgitError(f"Git repository not found at '{repo_path}'.")
+
+    head_res = subprocess.run(
+        ["git", "-C", str(repo_path), "rev-parse", "--verify", "HEAD"],
+        capture_output=True,
+        text=True,
+    )
+    if head_res.returncode != 0:
+        return False
+
+    status_res = subprocess.run(
+        ["git", "-C", str(repo_path), "status", "--porcelain=v1", "--branch"],
+        capture_output=True,
+        text=True,
+    )
+    if status_res.returncode == 0:
+        lines: list[str] = status_res.stdout.splitlines()
+        branch_line: str = lines[0] if lines else ""
+        if "ahead " in branch_line:
+            return True
+        if "..." in branch_line:
+            return False
+
+    unpushed_res = subprocess.run(
+        ["git", "-C", str(repo_path), "rev-list", "--count", "HEAD", "--not", "--remotes=origin"],
+        capture_output=True,
+        text=True,
+    )
+    if unpushed_res.returncode == 0 and unpushed_res.stdout.strip() not in {"", "0"}:
+        return True
+
+    return False
+
+def git_push_to_staging(repo_path: Path) -> None:
+    """Pushes committed changes from working/repo to origin (staging)."""
+    if not (repo_path / ".git").exists():
+        raise EgitError(f"Git repository not found at '{repo_path}'.")
+
+    upstream_res = subprocess.run(
+        ["git", "-C", str(repo_path), "rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"],
+        capture_output=True,
+        text=True,
+    )
+    if upstream_res.returncode == 0:
+        push_cmd: list[str] = ["git", "-C", str(repo_path), "push"]
+    else:
+        push_cmd = ["git", "-C", str(repo_path), "push", "-u", "origin", "HEAD"]
+
+    push_res = subprocess.run(
+        push_cmd,
+        capture_output=True,
+        text=True,
+    )
+    if push_res.returncode != 0:
+        err_detail: str = push_res.stderr.strip() or push_res.stdout.strip()
+        raise EgitError(
+            f"git push to staging failed in '{repo_path}':\n"
+            f"{err_detail}\n"
+            "Staging remains locked (EDITING) and mounted R/W. "
+            "Resolve the divergence in working/repo, push to staging manually, and finish with 'egit write'."
+        )
 
 def git_fetch_and_ff_merge(repo_path: Path) -> None:
     """Fetches from origin and attempts a fast-forward merge, warning on divergence."""
@@ -591,11 +750,11 @@ def main() -> None:
             elif args.command == "close":
                 handle_close(args, project_name, paths)
             elif args.command == "push":
-                print(f"Executing: push on {project_name}")
+                handle_push(args, project_name, paths)
             elif args.command == "dirty":
-                print(f"Executing: dirty on {project_name}")
+                handle_dirty(args, project_name, paths)
             elif args.command == "write":
-                print(f"Executing: write on {project_name}")
+                handle_write(args, project_name, paths)
     except (EgitError, LockSyncError) as e:
         print(f"Error: {e}", file=sys.stderr)
         sys.exit(1)
