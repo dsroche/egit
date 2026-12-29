@@ -171,7 +171,7 @@ If `local_folder` is omitted on `sync`, `edit`, or `save`, `locksync` searches t
 
 ## Part 2: `egit` — Encrypted Git Vault Manager
 
-All `egit` commands accept `-p / --project <name>` (falling back to `"default"` in `~/.config/egit/config.json`) and `-f / --force` to override non-fatal safety checks.
+All `egit` commands accept `-p / --project <name>` (falling back to `"default"` in `~/.config/egit/config.json`), `-f / --force` to override standard local safety checks, and `-ff / --dangerous-force` to override active lock or transaction checks.
 
 ### `egit status [--remote]`
 Inspects local mount and lock states without touching the network by default.
@@ -201,7 +201,7 @@ Sets up an existing remote project on a second machine.
 ### `egit open`
 Starts a working session and fetches upstream updates.
 1. Prompts for your project passphrase (if not already present in the kernel keyring), caches it as `egit:<project>` via `keyctl`, and mounts `working/` R/W if not already mounted.
-2. Verifies `staging/` has no active `EDITING` or `SYNCING` lock state (halts unless `-f` is passed).
+2. Verifies `staging/` has no active `EDITING` or `SYNCING` lock state (halts unless `-ff / --dangerous-force` is passed).
 3. Unmounts `staging` if currently mounted, runs `LockSync.sync()` to pull the latest `<remote_path>/data/` ciphertext down into `staging/data/` under a `"read-only"` lock, and immediately releases the remote lock.
 4. Mounts `staging/data/` Read-Only (`-ro`) at `/run/user/$UID/egit/<project>/staging` using the cached passphrase from `keyctl` (keeping `origin` accessible for read-only Git queries while preventing accidental direct pushes).
 5. Runs `git fetch --tags --prune origin` inside `working/repo/`, followed by `git merge --ff-only`. If histories have diverged, warns you and leaves both mounts active so you can merge or rebase inside `working/repo/`.
@@ -221,7 +221,9 @@ Low-level recovery and manual transaction commands.
 
 ### `egit close`
 Ends a session, clears plaintext mounts from RAM, and evicts the cached passphrase.
-1. Verifies `staging` is not in the `EDITING` or `SYNCING` state (and checks for uncommitted Git changes in `working/repo`). Refuses to close if a transaction is open unless `-f / --force` is specified.
+1. Checks for active work before unmounting:
+   * **Uncommitted or unpushed Git changes in `working/repo`:** Refuses to close unless `-f / --force` (or `-ff / --dangerous-force`) is specified.
+   * **Active transaction (`staging` in `EDITING` or `SYNCING` state, or mounted R/W):** Refuses to close unless `-ff / --dangerous-force` is specified.
 2. Unmounts `/run/user/$UID/egit/<project>/staging` and `/run/user/$UID/egit/<project>/working` via `fusermount -u`.
 3. Revokes and unlinks `egit:<project>` from the Linux kernel keyring (`keyctl`).
 
