@@ -212,14 +212,20 @@ fi
 
 # 10. Interactive TTY 'egit open' launches bash in working/repo and auto-closes on exit
 python3 - "$PASS" "$plain_repo" <<'EOF'
+import fcntl
 import os
 import pty
 import select
 import subprocess
 import sys
+import termios
 
 passphrase = sys.argv[1]
 expected_repo = sys.argv[2]
+
+def setup_controlling_tty():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
 
 master_fd, slave_fd = pty.openpty()
 proc = subprocess.Popen(
@@ -227,6 +233,7 @@ proc = subprocess.Popen(
     stdin=slave_fd,
     stdout=slave_fd,
     stderr=slave_fd,
+    preexec_fn=setup_controlling_tty,
     close_fds=True,
 )
 os.close(slave_fd)
