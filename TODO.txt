@@ -1,0 +1,32 @@
+# egit & locksync Design & Implementation TODO
+
+## 1. Disaster Recovery & `.staging_passphrase` Handling (`egit create` / `bootstrap`)
+- [ ] Address the "lost laptop" recovery risk where a randomly generated `.staging_passphrase` only exists inside the machine-local `working/` vault.
+- [ ] Decide on the mechanism:
+  - Option A: Print `.staging_passphrase` prominently during `egit create` (and provide a command to view it) so the user backs it up in a password manager.
+  - Option B: Store an encrypted backup of `.staging_passphrase` on the remote server or derive/prompt for it.
+
+## 2. `staging` Mount Lifecycle (Persistent RO vs. Transient Mounts)
+- [ ] Decide whether `staging` should remain mounted Read-Only (`-ro`) during an open session or only be mounted transiently during `create`, `bootstrap`, `open` (for `git fetch`), `push`, and `dirty`.
+- [ ] Update `README.md` and `egit.py` workflows accordingly.
+
+## 3. `egit close` Behavior with Local Git Changes vs. Active Locks
+- [ ] Refuse to close (without `-f/--force`) if `staging` has an active `locksync` lock (`EDITING` / `SYNCING`) or is mounted R/W.
+- [ ] Decide how `egit close` handles uncommitted or unpushed changes in `working/repo` (e.g., warn the user so they can still unmount/lock their vault when offline, rather than blocking `close`).
+
+## 4. `egit status` Refinements
+- [ ] Read `locksync` state (`NONE`, `SYNCING`, `EDITING`) directly from `staging/` on disk (which does not require `working` to be mounted).
+- [ ] When `working` is mounted, also check and display Git status for `working/repo` (clean, uncommitted changes, unpushed commits).
+- [ ] Update `check_remote_status` (`--remote`) to match `locksync`'s remote layout (`<remote_path>/lock/info.txt` and `<remote_path>/data/`).
+
+## 5. `locksync` Fixes & Simplifications
+- [ ] Fix typo in `RemoteClient.initialize_remote(force=True)`: `p` -> `mkdir -p`.
+- [ ] Consider combining remote `mkdir` lock creation, IP detection, and writing `lock/info.txt` into fewer SSH calls (and potentially eliminating `scp`).
+- [ ] Consider whether `LockManager.upgrade()` is needed during `edit()`, or if `edit()` can acquire ` RW` / clean up on failure.
+- [ ] Review `chmod -R u+w` / `a-w` behavior with `rsync` permissions (`0444` git objects vs. writable files).
+- [ ] Clean up `Config` / `LockSync` dataclass (`# TODO refactor and remove this` in `locksync.py`).
+
+## 6. Implement `egit/egit.py` & Tests
+- [ ] Remove obsolete `egit-old.py` once `egit/egit.py` is updated.
+- [ ] Implement all `egit` commands (`create`, `bootstrap`, `open`, `close`, `push`, `dirty`, `write`, `status`) using `LockSync`.
+- [ ] Add automated tests for `egit` (similar to `test/test-locksync.sh`).
