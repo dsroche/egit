@@ -259,33 +259,37 @@ class LockManager:
 
     def release(self, lock_type: LockType) -> None:
         try:
-            local_info = self._check_local_lock_state(lock_type)
-            q_lock = shlex.quote(self.remote.remote_lock_path)
-            q_info = shlex.quote(self.remote.remote_info_path)
-            q_expected = shlex.quote(json.dumps(local_info, indent=4))
+            try:
+                local_info = self._check_local_lock_state(lock_type)
+                q_lock = shlex.quote(self.remote.remote_lock_path)
+                q_info = shlex.quote(self.remote.remote_info_path)
+                q_expected = shlex.quote(json.dumps(local_info, indent=4))
 
-            # Single atomic SSH call: verify remote info.txt matches local state, then remove lock
-            cmd = (
-                f"content=$(cat {q_info} 2>/dev/null) || exit 1; "
-                f'if [ "$content" = {q_expected} ]; then '
-                f"rm -rf {q_lock}; "
-                f"else "
-                f'printf "%s\\n" "$content"; exit 2; '
-                f"fi"
-            )
-            res = self.remote.run_ssh_nocheck(cmd)
-            if res.returncode == 1:
-                raise LockSyncError("Could not read remote lock info. The remote lock may have been broken by another user.")
-            if res.returncode != 0:
-                self._validate_remote_info(local_info, res.stdout)
-                self.remote.run_ssh_nocheck(f"rm -rf {q_lock}")
-        except LockSyncError as e:
-            print(f"\n[Warning] {e} Leaving remote lock intact.", file=sys.stderr)
+                # Single atomic SSH call: verify remote info.txt matches local state, then remove lock
+                cmd = (
+                    f"content=$(cat {q_info} 2>/dev/null) || exit 1; "
+                    f'if [ "$content" = {q_expected} ]; then '
+                    f"rm -rf {q_lock}; "
+                    f"else "
+                    f'printf "%s\\n" "$content"; exit 2; '
+                    f"fi"
+                )
+                res = self.remote.run_ssh_nocheck(cmd)
+                if res.returncode == 1:
+                    raise LockSyncError("Could not read remote lock info. The remote lock may have been broken by another user.")
+                if res.returncode == 2:
+                    self._validate_remote_info(local_info, res.stdout)
+                    raise LockSyncError("Remote lock info does not match local info. Lock was likely broken and re-acquired by another user.")
+                if res.returncode != 0:
+                    raise LockSyncError(f"SSH command failed.\nCommand: {cmd}\nStdout: {res.stdout}\nStderr: {res.stderr}")
+            except LockSyncError as e:
+                print(f"\n[Warning] {e} Leaving remote lock intact.", file=sys.stderr)
 
-        # Always enforce local read-only state and clear local lock files,
-        # even if the remote lock was lost, to ensure local integrity.
-        self.local_mgr.set_permissions(writable=False)
-        self.local_mgr.clear_state_files()
+            # Always enforce local read-only state and clear local lock files,
+            # even if the remote lock was lost, to ensure local integrity.
+            self.local_mgr.set_permissions(writable=False)
+        finally:
+            self.local_mgr.clear_state_files()
 
 
 # --- Orchestrator class ---

@@ -124,7 +124,17 @@ fi
 printf '%s\n' "$PASS" | python3 -m egit.egit open
 [[ -f "$plain_repo/f0" ]]
 
-# 5. Bootstrap second instance 'copy' from remote
+# 5. Bootstrap second instance 'copy' from remote (testing wrong passphrase rejection & vault cleanup)
+echo "vvvvvvvvvv should give an error (bootstrap with wrong passphrase) vvvvvvvvvvvvvvvv"
+if printf '%s\n' "wrong-passphrase" | python3 -m egit.egit bootstrap copy servername remfold; then
+  echo "ERROR: bootstrap with wrong passphrase should have failed!"
+  exit 1
+fi
+if [[ -e "$XDG_DATA_HOME/egit/vaults/copy" ]]; then
+  echo "ERROR: failed bootstrap did not clean up newly created vault directory!"
+  exit 1
+fi
+
 printf '%s\n' "$PASS" | python3 -m egit.egit bootstrap copy servername remfold
 diff -s "$plain_repo/f0" "$copy_repo/f0"
 

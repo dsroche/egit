@@ -270,8 +270,8 @@ Sets up an existing remote project on a second machine.
 1. Prompts for `remote_host` and `remote_path` (if not supplied on the command line) and the project's passphrase, caching it in the kernel keyring (`keyctl padd user "egit:<project>" @u`).
 2. Registers the project in `~/.config/egit/config.json`.
 3. Runs `LockSync.add()` on `staging/` to acquire a temporary `"read-only"` lock, `rsync` `<remote_path>/data/` down into `staging/data/`, release the remote lock, and set `staging/data/` `a-w`.
-4. Initializes a machine-local `working/` `gocryptfs` vault using the cached passphrase, mounts it R/W, and writes `egit.json`.
-5. Mounts `staging/data/` Read-Only (`-ro`) at `/run/user/$UID/egit/<project>/staging` using the cached passphrase and clones it into `working/repo/`.
+4. Mounts `staging/data/` Read-Only (`-ro`) at `/run/user/$UID/egit/<project>/staging` using the cached passphrase (verifying the passphrase before initializing `working/`).
+5. Initializes a machine-local `working/` `gocryptfs` vault using the cached passphrase, mounts it R/W, writes `egit.json`, and clones `staging` into `working/repo/`.
 6. If run interactively from a terminal, launches a new interactive `bash` shell in `working/repo/` and automatically attempts `egit close` when that shell exits.
 
 ### `egit open [project]` & `egit fetch`

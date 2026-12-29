@@ -232,6 +232,10 @@ def handle_create(args: EgitArgs, config: GlobalConfig) -> None:
     key_id: str = cache_passphrase(project_name, passphrase)
     prev_config: GlobalConfig = copy.deepcopy(config)
     paths: ProjectPaths = register_project_in_config(project_name, config, force=args.force)
+    vault_dir: Path = paths["working_cipher"].parent
+    vault_existed: bool = vault_dir.exists()
+    working_existed: bool = paths["working_cipher"].exists()
+    staging_existed: bool = paths["staging_locksync"].exists()
     local_config: LocalConfig = {"remote_host": remote_host, "remote_path": remote_path}
     locksync: LockSync = get_locksync(paths, local_config, force=args.force)
 
@@ -274,6 +278,12 @@ def handle_create(args: EgitArgs, config: GlobalConfig) -> None:
             unmount_fuse(paths["working_plain"])
         except Exception:
             pass
+        cleanup_failed_vault_init(
+            paths,
+            vault_existed=vault_existed,
+            working_existed=working_existed,
+            staging_existed=staging_existed,
+        )
         save_global_config(prev_config)
         evict_passphrase(project_name)
         raise
@@ -291,6 +301,10 @@ def handle_bootstrap(args: EgitArgs, config: GlobalConfig) -> None:
     # 2. Register the project in ~/.config/egit/config.json
     prev_config: GlobalConfig = copy.deepcopy(config)
     paths: ProjectPaths = register_project_in_config(project_name, config, force=args.force)
+    vault_dir: Path = paths["working_cipher"].parent
+    vault_existed: bool = vault_dir.exists()
+    working_existed: bool = paths["working_cipher"].exists()
+    staging_existed: bool = paths["staging_locksync"].exists()
     local_config: LocalConfig = {"remote_host": remote_host, "remote_path": remote_path}
     locksync: LockSync = get_locksync(paths, local_config, force=args.force)
 
@@ -302,13 +316,13 @@ def handle_bootstrap(args: EgitArgs, config: GlobalConfig) -> None:
         # 3. Run LockSync.add() on staging/ to pull remote ciphertext under RO lock and set a-w
         locksync.add()
 
-        # 4. Initialize machine-local working/ gocryptfs vault, mount R/W, and write egit.json
+        # 4. Mount staging/data/ Read-Only (-ro) first so a wrong passphrase fails immediately
+        mount_gocryptfs(paths["staging_cipher"], paths["staging_plain"], key_id, readonly=True)
+
+        # 5. Initialize machine-local working/ gocryptfs vault, mount R/W, write egit.json, and clone staging
         init_gocryptfs(paths["working_cipher"], key_id, force=args.force)
         mount_gocryptfs(paths["working_cipher"], paths["working_plain"], key_id, readonly=False)
         save_local_config(paths["local_config"], local_config)
-
-        # 5. Mount staging/data/ Read-Only (-ro) and clone it into working/repo/
-        mount_gocryptfs(paths["staging_cipher"], paths["staging_plain"], key_id, readonly=True)
         git_clone_staging_to_working(paths["staging_plain"], paths["working_repo"], force=args.force)
     except Exception:
         try:
@@ -319,6 +333,12 @@ def handle_bootstrap(args: EgitArgs, config: GlobalConfig) -> None:
             unmount_fuse(paths["working_plain"])
         except Exception:
             pass
+        cleanup_failed_vault_init(
+            paths,
+            vault_existed=vault_existed,
+            working_existed=working_existed,
+            staging_existed=staging_existed,
+        )
         save_global_config(prev_config)
         evict_passphrase(project_name)
         raise
@@ -700,6 +720,31 @@ def cleanup_mount_point(mount_point: Path) -> None:
             break
         curr = curr.parent
 
+def cleanup_failed_vault_init(
+    paths: ProjectPaths,
+    *,
+    vault_existed: bool,
+    working_existed: bool,
+    staging_existed: bool,
+) -> None:
+    """Removes newly created vault directories after a failed create or bootstrap."""
+    vault_dir: Path = paths["working_cipher"].parent
+    if not vault_existed:
+        if vault_dir.exists():
+            subprocess.run(["chmod", "-R", "u+w", str(vault_dir)], capture_output=True, text=True)
+            shutil.rmtree(vault_dir, ignore_errors=True)
+        remove_empty_dir(VAULTS_DIR)
+        return
+
+    if not working_existed and paths["working_cipher"].exists():
+        subprocess.run(["chmod", "-R", "u+w", str(paths["working_cipher"])], capture_output=True, text=True)
+        shutil.rmtree(paths["working_cipher"], ignore_errors=True)
+    if not staging_existed and paths["staging_locksync"].exists():
+        subprocess.run(["chmod", "-R", "u+w", str(paths["staging_locksync"])], capture_output=True, text=True)
+        shutil.rmtree(paths["staging_locksync"], ignore_errors=True)
+    remove_empty_dir(vault_dir)
+    remove_empty_dir(VAULTS_DIR)
+
 def cleanup_all_empty_mount_dirs() -> None:
     """Cleans up any empty unmounted mountpoint directories under RUN_DIR."""
     if not RUN_DIR.exists() or not RUN_DIR.is_dir() or os.path.ismount(RUN_DIR):
@@ -1050,22 +1095,25 @@ def check_remote_status(paths: ProjectPaths) -> None:
     print("  └─ Checking server lock... ", end="", flush=True)
     lock_cmd: list[str] = [
         "ssh", "-q", "-oBatchMode=yes", remote_host,
-        f"cat {shlex.quote(lock_info_path)} 2>/dev/null"
+        f"cat {shlex.quote(lock_info_path)} 2>/dev/null || true"
     ]
     try:
         result = subprocess.run(lock_cmd, capture_output=True, text=True, timeout=10)
         raw_info: str = result.stdout.strip()
-        if result.returncode == 0 and raw_info:
-            try:
-                info: dict[str, Any] = json.loads(raw_info)
-                ltype = info.get("lock_type", "unknown")
-                host = info.get("hostname", "unknown")
-                ts = info.get("timestamp", "unknown")
-                print(f"LOCKED ({ltype} by {host} at {ts})")
-            except json.JSONDecodeError:
-                print(f"LOCKED -> {raw_info}")
+        if result.returncode == 0:
+            if raw_info:
+                try:
+                    info: dict[str, Any] = json.loads(raw_info)
+                    ltype = info.get("lock_type", "unknown")
+                    host = info.get("hostname", "unknown")
+                    ts = info.get("timestamp", "unknown")
+                    print(f"LOCKED ({ltype} by {host} at {ts})")
+                except json.JSONDecodeError:
+                    print(f"LOCKED -> {raw_info}")
+            else:
+                print("UNLOCKED")
         else:
-            print("UNLOCKED")
+            print("ERROR (SSH connection failed)")
     except subprocess.TimeoutExpired:
         print("TIMEOUT")
     except Exception as e:
