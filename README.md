@@ -153,7 +153,7 @@ If `local_folder` is omitted on `sync`, `edit`, or `save`, `locksync` searches t
 * **`locksync add <local_folder> <remote_server> <remote_dir>`**
   1. Creates `<local_folder>/data` locally and verifies `<remote_dir>` exists on the server.
   2. Acquires a `"read-only"` lock (creates remote `<remote_dir>/lock`, writes local `SYNCING`, uploads to `<remote_dir>/lock/info.txt`).
-  3. Sets `chmod -R u+w <local_folder>/data` and runs `rsync -avz -s --delete <remote_server>:<remote_dir>/data/ <local_folder>/data/`.
+  3. Sets `chmod -R u+w <local_folder>/data` and runs `rsync -avzc -s --delete <remote_server>:<remote_dir>/data/ <local_folder>/data/`.
   4. Verifies and releases the remote lock (`rm -rf <remote_dir>/lock`), removes `SYNCING`, sets `chmod -R a-w <local_folder>/data`, and saves `locksync.json` (unless `-n`).
 * **`locksync sync [local_folder]`**
   1. Acquires a `"read-only"` lock (`SYNCING`).
@@ -163,7 +163,7 @@ If `local_folder` is omitted on `sync`, `edit`, or `save`, `locksync` searches t
   2. Leaves `data/` writable (`u+w`) and the remote lock held so you can modify files in `data/`.
 * **`locksync save [local_folder]`**
   1. Verifies local `EDITING` matches remote `<remote_dir>/lock/info.txt` (halting if another machine broke your lock).
-  2. Runs `rsync -avz -s --delete <local_folder>/data/ <remote_server>:<remote_dir>/data/`.
+  2. Runs `rsync -avzc -s --delete <local_folder>/data/ <remote_server>:<remote_dir>/data/`.
   3. If `rsync` succeeds, removes remote `<remote_dir>/lock`, sets `chmod -R a-w <local_folder>/data`, and removes local `EDITING`.
 
 ---
@@ -179,7 +179,7 @@ Inspects local mount, lock, and Git states without touching the network by defau
   * `STAGING`: `Unmounted`, `Mounted (RO)`, or `Mounted (R/W)`
   * `LOCK`: `NONE`, `SYNCING`, or `EDITING` (read directly from `staging/` on disk, so it is always visible even when `working` is unmounted)
   * `GIT`: When `working` is mounted, inspects `working/repo` and reports `Clean`, `Uncommitted`, `Unpushed`, `Behind`, or `Diverged` (`-` when `working` is unmounted)
-* **With `--remote`:** Connects via SSH (requires `working` to be mounted so `egit.json` is readable) to inspect `<remote_path>/lock/info.txt` and runs `rsync -ani --no-perms -s --delete` between `<remote_host>:<remote_path>/data/` and local `staging/data/` to detect ciphertext drift.
+* **With `--remote`:** Connects via SSH (requires `working` to be mounted so `egit.json` is readable) to inspect `<remote_path>/lock/info.txt` and runs `rsync -acni --no-perms -s --delete` between `<remote_host>:<remote_path>/data/` and local `staging/data/` to detect ciphertext drift.
 
 ### `egit create -p <project>`
 Initializes a brand-new encrypted project from scratch and leaves it open.

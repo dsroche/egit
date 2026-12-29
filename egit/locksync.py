@@ -121,7 +121,7 @@ class RemoteClient:
         local = f"{self.local_data_path}/"
         remote = f"{self.remote_server}:{self.remote_data_path}/"
 
-        cmd = ["rsync", "-avz", "-s", "--delete"]
+        cmd = ["rsync", "-avzc", "-s", "--delete"]
         if direction == Direction.UP:
             cmd.extend([local, remote])
         else:

@@ -1045,9 +1045,9 @@ def check_remote_status(paths: ProjectPaths) -> None:
 
     # --- Check Ciphertext Drift ---
     print("  └─ Checking upstream drift... ", end="", flush=True)
-    # Using -ani --no-perms -s: archive (ignoring local a-w vs remote u+w), dry-run, itemize-changes
+    # Using -acni --no-perms -s: archive + checksum (ignoring local a-w vs remote u+w), dry-run, itemize-changes
     rsync_cmd: list[str] = [
-        "rsync", "-ani", "--no-perms", "-s", "--delete",
+        "rsync", "-acni", "--no-perms", "-s", "--delete",
         f"{remote_host}:{staging_remote}",
         str(paths["staging_cipher"]) + "/"
     ]
