@@ -96,14 +96,22 @@ status_out=$(python3 -m egit.egit status --remote)
 [[ "$status_out" == *"Clean"* ]]
 [[ "$status_out" == *"IN SYNC"* ]]
 
-# 4. Close and re-open 'plain' (testing keyring eviction and wrong passphrase rejection)
+# 4. Close and re-open 'plain' (testing keyring eviction, wrong passphrase rejection, and empty dir cleanup)
 python3 -m egit.egit close
 status_out=$(python3 -m egit.egit status)
 [[ "$status_out" == *"Unmounted"* ]]
+if [[ -e "$XDG_RUNTIME_DIR/egit" ]]; then
+  echo "ERROR: empty mountpoint directories were not cleaned up on close!"
+  exit 1
+fi
 
 echo "vvvvvvvvvv should give an error (open with wrong passphrase) vvvvvvvvvvvvvvvv"
 if printf '%s\n' "wrong-passphrase" | python3 -m egit.egit open; then
   echo "ERROR: open with wrong passphrase should have failed!"
+  exit 1
+fi
+if [[ -e "$XDG_RUNTIME_DIR/egit" ]]; then
+  echo "ERROR: empty mountpoint directories were not cleaned up after failed open!"
   exit 1
 fi
 
@@ -123,8 +131,12 @@ remote_status_out=$(python3 -m egit.egit status --remote -p plain)
 [[ "$remote_status_out" == *"LOCKED (read-write"* ]]
 
 echo "vvvvvvvvvv should give an error (open while remote lock is held) vvvvvvvvvvvvvvvv"
-if python3 -m egit.egit open -p plain; then
+if python3 -m egit.egit open -p plain </dev/null; then
   echo "ERROR: open should have failed while remote lock is held!"
+  exit 1
+fi
+if [[ -e "$XDG_RUNTIME_DIR/egit/plain/staging" ]]; then
+  echo "ERROR: unmounted staging mountpoint directory was not cleaned up after failed open!"
   exit 1
 fi
 
@@ -153,7 +165,7 @@ if [[ -e "$plain_repo/fold/er/f1" ]]; then
   exit 1
 fi
 
-python3 -m egit.egit open -p plain
+python3 -m egit.egit open -p plain </dev/null
 if [[ ! -d "$plain_repo/fold/er" ]] || [[ ! -f "$plain_repo/fold/er/f1" ]]; then
   echo "ERROR: directory sync test failed!"
   exit 1
@@ -186,12 +198,75 @@ git -C "$plain_repo" rebase origin/main
 git -C "$plain_repo" push
 python3 -m egit.egit write -p plain
 
-python3 -m egit.egit open -p copy
+python3 -m egit.egit open -p copy </dev/null
 diff -s "$plain_repo/f0" "$copy_repo/f0"
 diff -s "$plain_repo/f2" "$copy_repo/f2"
 
-# 9. Close both projects cleanly
+# 9. Close both projects cleanly and verify mountpoint cleanup
 python3 -m egit.egit close -p plain
 python3 -m egit.egit close -p copy
+if [[ -e "$XDG_RUNTIME_DIR/egit" ]]; then
+  echo "ERROR: empty mountpoint directories were not cleaned up after closing all projects!"
+  exit 1
+fi
+
+# 10. Interactive TTY 'egit open' launches bash in working/repo and auto-closes on exit
+python3 - "$PASS" "$plain_repo" <<'EOF'
+import os
+import pty
+import select
+import subprocess
+import sys
+
+passphrase = sys.argv[1]
+expected_repo = sys.argv[2]
+
+master_fd, slave_fd = pty.openpty()
+proc = subprocess.Popen(
+    ["python3", "-m", "egit.egit", "open", "-p", "plain"],
+    stdin=slave_fd,
+    stdout=slave_fd,
+    stderr=slave_fd,
+    close_fds=True,
+)
+os.close(slave_fd)
+
+output = b""
+sent_pass = False
+sent_cmds = False
+
+while True:
+    r, _, _ = select.select([master_fd], [], [], 10.0)
+    if not r:
+        break
+    try:
+        chunk = os.read(master_fd, 4096)
+    except OSError:
+        break
+    if not chunk:
+        break
+    output += chunk
+    text = output.decode(errors="replace")
+    if not sent_pass and "Passphrase for 'plain':" in text:
+        os.write(master_fd, (passphrase + "\n").encode())
+        sent_pass = True
+    if not sent_cmds and "Launching interactive bash shell" in text:
+        os.write(master_fd, b"pwd > \"$HOME/tty_pwd.txt\"\nexit\n")
+        sent_cmds = True
+
+os.close(master_fd)
+rc = proc.wait(timeout=15)
+if rc != 0:
+    print(output.decode(errors="replace"), file=sys.stderr)
+    sys.exit(rc)
+EOF
+
+[[ "$(cat "$thome/tty_pwd.txt")" == "$plain_repo" ]]
+status_out=$(python3 -m egit.egit status -p plain)
+[[ "$status_out" == *"Unmounted"* ]]
+if [[ -e "$XDG_RUNTIME_DIR/egit" ]]; then
+  echo "ERROR: empty mountpoint directories were not cleaned up after interactive open exit!"
+  exit 1
+fi
 
 echo "EGIT TEST PASSED"

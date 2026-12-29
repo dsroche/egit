@@ -46,7 +46,7 @@ egit push
 egit status
 egit status --remote
 
-# 5. Unmount vaults and evict the passphrase from the kernel keyring when done
+# 5. Unmount vaults, remove empty mountpoint directories, and evict passphrase when done
 cd ~
 egit close
 ```
@@ -54,7 +54,8 @@ egit close
 **Resume work later or set up a second machine:**
 
 ```bash
-# On the same machine: mount vaults, sync from remote, and fast-forward
+# On the same machine: mount vaults, sync from remote, fast-forward, and open a bash shell in working/repo
+# (exiting the shell automatically runs 'egit close')
 egit open
 
 # On a second machine: clone an existing remote project
@@ -278,6 +279,7 @@ Starts a working session and pulls (`open`) or fetches (`fetch`) upstream update
 3. Unmounts `staging` if currently mounted, runs `LockSync.sync()` to pull the latest `<remote_path>/data/` ciphertext down into `staging/data/` under a `"read-only"` lock, and immediately releases the remote lock.
 4. Mounts `staging/data/` Read-Only (`-ro`) at `/run/user/$UID/egit/<project>/staging` using the cached passphrase from `keyctl` (keeping `origin` accessible for read-only Git queries while preventing accidental direct pushes).
 5. Runs `git fetch --tags --prune origin` inside `working/repo/`. For `egit open`, also runs `git merge --ff-only` (if histories have diverged, warns you and leaves both mounts active so you can merge or rebase inside `working/repo/`). For `egit fetch`, stops after fetching without modifying your working tree or current branch.
+6. For `egit open`, if run interactively from a terminal, launches a new interactive `bash` shell in `working/repo/` and automatically attempts `egit close` when that shell exits.
 
 ### `egit push`
 Publishes committed local work to the remote server. Composed of `dirty` + `git push` + `write`:
@@ -297,7 +299,7 @@ Ends a session, clears plaintext mounts from RAM, and evicts the cached passphra
 1. Checks for active work before unmounting:
    * **Uncommitted or unpushed Git changes in `working/repo`:** Refuses to close unless `-f / --force` (or `-ff / --dangerous-force`) is specified.
    * **Active transaction (`staging` in `EDITING` or `SYNCING` state, or mounted R/W):** Refuses to close unless `-ff / --dangerous-force` is specified.
-2. Unmounts `/run/user/$UID/egit/<project>/staging` and `/run/user/$UID/egit/<project>/working` via `fusermount -u`.
+2. Unmounts `/run/user/$UID/egit/<project>/staging` and `/run/user/$UID/egit/<project>/working` via `fusermount -u` and cleans up any empty mountpoint directories under `/run/user/$UID/egit`.
 3. Revokes and unlinks `egit:<project>` from the Linux kernel keyring (`keyctl`).
 
 ---

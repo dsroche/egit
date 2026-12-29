@@ -7,6 +7,7 @@ import argparse
 import getpass
 import shlex
 import shutil
+import signal
 import socket
 from pathlib import Path
 from typing import Any, TypedDict, cast
@@ -323,6 +324,11 @@ def handle_open(args: EgitArgs, project_name: str, paths: ProjectPaths, *, merge
     git_fetch_and_ff_merge(paths["working_repo"], merge=merge)
     if merge:
         print(f"Project '{project_name}' is open.")
+        if sys.stdin.isatty() and sys.stdout.isatty():
+            print(f"Launching interactive bash shell in '{paths['working_repo']}' (exit shell to close)...")
+            launch_interactive_shell(paths["working_repo"])
+            close_args = EgitArgs(project=project_name, command="close")
+            handle_close(close_args, project_name, paths)
     else:
         print(f"Fetched latest changes for '{project_name}'.")
 
@@ -342,9 +348,10 @@ def handle_close(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None
                 "Use -f / --force to close anyway."
             )
 
-    # 2. Unmount staging and working via fusermount -u
+    # 2. Unmount staging and working via fusermount -u and clean up empty mountpoint dirs
     unmount_fuse(paths["staging_plain"])
     unmount_fuse(paths["working_plain"])
+    cleanup_all_empty_mount_dirs()
 
     # 3. Revoke and unlink session passphrase from kernel keyring
     evict_passphrase(project_name)
@@ -653,15 +660,58 @@ def mount_gocryptfs(cipher_dir: Path, mount_point: Path, key_id: str, *, readonl
         key_rc: int = key_proc.wait()
 
     if key_rc != 0:
+        cleanup_mount_point(mount_point)
         err: str = key_stderr_bytes.decode(errors="replace").strip()
         raise EgitError(f"Failed to read passphrase from kernel keyring (key {key_id}): {err}")
     if mount_res.returncode != 0:
+        cleanup_mount_point(mount_point)
         err_msg: str = mount_res.stderr.strip() or mount_res.stdout.strip()
         raise EgitError(f"Failed to mount '{cipher_dir}' at '{mount_point}': {err_msg}")
 
+def remove_empty_dir(path: Path) -> bool:
+    """Removes path if it is an existing, unmounted, empty directory. Returns True if removed."""
+    if not path.exists() or not path.is_dir() or path.is_symlink() or os.path.ismount(path):
+        return False
+    try:
+        path.rmdir()
+        return True
+    except OSError:
+        return False
+
+def cleanup_mount_point(mount_point: Path) -> None:
+    """Removes an unmounted empty mountpoint and empty parent directories up to RUN_DIR."""
+    curr: Path = mount_point
+    while True:
+        if not remove_empty_dir(curr):
+            break
+        if curr == RUN_DIR or curr.parent == curr:
+            break
+        curr = curr.parent
+
+def cleanup_all_empty_mount_dirs() -> None:
+    """Cleans up any empty unmounted mountpoint directories under RUN_DIR."""
+    if not RUN_DIR.exists() or not RUN_DIR.is_dir() or os.path.ismount(RUN_DIR):
+        return
+    for project_dir in list(RUN_DIR.iterdir()):
+        if project_dir.is_dir() and not project_dir.is_symlink() and not os.path.ismount(project_dir):
+            for child in list(project_dir.iterdir()):
+                remove_empty_dir(child)
+            remove_empty_dir(project_dir)
+    remove_empty_dir(RUN_DIR)
+
+def launch_interactive_shell(repo_path: Path) -> None:
+    """Launches an interactive bash shell in repo_path and waits for it to exit."""
+    proc = subprocess.Popen(["bash", "-i"], cwd=repo_path)
+    old_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
+    try:
+        proc.wait()
+    finally:
+        signal.signal(signal.SIGINT, old_sigint)
+
 def unmount_fuse(mount_point: Path) -> None:
-    """Unmounts a FUSE mountpoint via fusermount -u if currently mounted."""
+    """Unmounts a FUSE mountpoint via fusermount -u if currently mounted and removes empty mount dirs."""
     if not os.path.ismount(mount_point):
+        cleanup_mount_point(mount_point)
         return
     try:
         subprocess.run(
@@ -672,6 +722,7 @@ def unmount_fuse(mount_point: Path) -> None:
         )
     except subprocess.CalledProcessError as e:
         raise EgitError(f"Failed to unmount '{mount_point}': {e.stderr.strip()}") from e
+    cleanup_mount_point(mount_point)
 
 def get_mount_state(mount_point: Path) -> str:
     """Returns 'Unmounted', 'Mounted (R/W)', or 'Mounted (RO)'."""
@@ -1159,6 +1210,8 @@ def main() -> None:
     except KeyboardInterrupt:
         print("\n[Cancelled] Operation interrupted by user.", file=sys.stderr)
         sys.exit(1)
+    finally:
+        cleanup_all_empty_mount_dirs()
 
 if __name__ == "__main__":
     main()
