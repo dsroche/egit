@@ -141,9 +141,17 @@ git -C "$copy_repo" commit -m "Add nested folder and f1"
 git -C "$copy_repo" push
 python3 -m egit.egit write -p copy
 
-# 7. Detect upstream drift on 'plain' and pull via 'open'
+# 7. Detect upstream drift on 'plain', fetch without merging via 'fetch', then pull via 'open'
 drift_out=$(python3 -m egit.egit status --remote -p plain)
 [[ "$drift_out" == *"DRIFT DETECTED"* ]]
+
+python3 -m egit.egit fetch -p plain
+status_out=$(python3 -m egit.egit status -p plain)
+[[ "$status_out" == *"Behind"* ]]
+if [[ -e "$plain_repo/fold/er/f1" ]]; then
+  echo "ERROR: fetch should not have merged changes into working tree!"
+  exit 1
+fi
 
 python3 -m egit.egit open -p plain
 if [[ ! -d "$plain_repo/fold/er" ]] || [[ ! -f "$plain_repo/fold/er/f1" ]]; then

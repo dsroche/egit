@@ -290,7 +290,7 @@ def handle_bootstrap(args: EgitArgs, config: GlobalConfig) -> None:
 
     print(f"Project '{project_name}' bootstrapped and open.")
 
-def handle_open(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
+def handle_open(args: EgitArgs, project_name: str, paths: ProjectPaths, *, merge: bool = True) -> None:
     # 1. Ensure passphrase is in keyring and mount working/ R/W if not already mounted
     key_id, newly_cached = ensure_passphrase_in_keyring(project_name)
     try:
@@ -319,9 +319,15 @@ def handle_open(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
             evict_passphrase(project_name)
         raise
 
-    # 5. Fetch upstream refs and attempt fast-forward merge in working/repo
-    git_fetch_and_ff_merge(paths["working_repo"])
-    print(f"Project '{project_name}' is open.")
+    # 5. Fetch upstream refs and (if merge=True) attempt fast-forward merge in working/repo
+    git_fetch_and_ff_merge(paths["working_repo"], merge=merge)
+    if merge:
+        print(f"Project '{project_name}' is open.")
+    else:
+        print(f"Fetched latest changes for '{project_name}'.")
+
+def handle_fetch(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
+    handle_open(args, project_name, paths, merge=False)
 
 def handle_close(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
     # 1a. Check for active transaction on staging (requires -ff / --dangerous-force)
@@ -972,8 +978,8 @@ def git_push_to_staging(repo_path: Path) -> None:
             "Resolve the divergence in working/repo, push to staging manually, and finish with 'egit write'."
         )
 
-def git_fetch_and_ff_merge(repo_path: Path) -> None:
-    """Fetches from origin and attempts a fast-forward merge, warning on divergence."""
+def git_fetch_and_ff_merge(repo_path: Path, *, merge: bool = True) -> None:
+    """Fetches from origin and optionally attempts a fast-forward merge, warning on divergence."""
     if not (repo_path / ".git").exists():
         raise EgitError(f"Git repository not found at '{repo_path}'.")
 
@@ -986,6 +992,9 @@ def git_fetch_and_ff_merge(repo_path: Path) -> None:
         )
     except subprocess.CalledProcessError as e:
         raise EgitError(f"git fetch failed in '{repo_path}':\n{e.stderr.strip()}") from e
+
+    if not merge:
+        return
 
     merge_res = subprocess.run(
         ["git", "-C", str(repo_path), "merge", "--ff-only"],
@@ -1106,6 +1115,7 @@ def main() -> None:
     cmd_bootstrap.add_argument("remote_path", nargs="?", default=None, help="Remote directory path (e.g. /var/git/project)")
 
     subparsers.add_parser("open", parents=[common_parser], help="Mount vaults and pull changes")
+    subparsers.add_parser("fetch", parents=[common_parser], help="Mount vaults and fetch changes without merging")
     subparsers.add_parser("close", parents=[common_parser], help="Safely unmount vaults")
 
     subparsers.add_parser("push", parents=[common_parser], help="Safe macro: push local changes to remote")
@@ -1133,6 +1143,8 @@ def main() -> None:
             project_name, paths = resolve_single_project(args, config)
             if args.command == "open":
                 handle_open(args, project_name, paths)
+            elif args.command == "fetch":
+                handle_fetch(args, project_name, paths)
             elif args.command == "close":
                 handle_close(args, project_name, paths)
             elif args.command == "push":

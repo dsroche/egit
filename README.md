@@ -271,13 +271,13 @@ Sets up an existing remote project on a second machine.
 4. Initializes a machine-local `working/` `gocryptfs` vault using the cached passphrase, mounts it R/W, and writes `egit.json`.
 5. Mounts `staging/data/` Read-Only (`-ro`) at `/run/user/$UID/egit/<project>/staging` using the cached passphrase and clones it into `working/repo/`.
 
-### `egit open`
-Starts a working session and fetches upstream updates.
+### `egit open` & `egit fetch`
+Starts a working session and pulls (`open`) or fetches (`fetch`) upstream updates.
 1. Prompts for your project passphrase (if not already present in the kernel keyring), caches it as `egit:<project>` via `keyctl`, and mounts `working/` R/W if not already mounted.
 2. Verifies `staging/` has no active `EDITING` or `SYNCING` lock state (halts unless `-ff / --dangerous-force` is passed).
 3. Unmounts `staging` if currently mounted, runs `LockSync.sync()` to pull the latest `<remote_path>/data/` ciphertext down into `staging/data/` under a `"read-only"` lock, and immediately releases the remote lock.
 4. Mounts `staging/data/` Read-Only (`-ro`) at `/run/user/$UID/egit/<project>/staging` using the cached passphrase from `keyctl` (keeping `origin` accessible for read-only Git queries while preventing accidental direct pushes).
-5. Runs `git fetch --tags --prune origin` inside `working/repo/`, followed by `git merge --ff-only`. If histories have diverged, warns you and leaves both mounts active so you can merge or rebase inside `working/repo/`.
+5. Runs `git fetch --tags --prune origin` inside `working/repo/`. For `egit open`, also runs `git merge --ff-only` (if histories have diverged, warns you and leaves both mounts active so you can merge or rebase inside `working/repo/`). For `egit fetch`, stops after fetching without modifying your working tree or current branch.
 
 ### `egit push`
 Publishes committed local work to the remote server. Composed of `dirty` + `git push` + `write`:
