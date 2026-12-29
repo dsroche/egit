@@ -244,7 +244,7 @@ If `local_folder` is omitted on `sync`, `edit`, or `save`, `locksync` searches t
 
 ## Part 2: `egit` — Encrypted Git Vault Manager
 
-All `egit` commands accept `-f / --force` to override standard local safety checks and `-ff / --dangerous-force` to override active lock or transaction checks. `create` and `bootstrap` take `<project>` as a required first positional argument, `open` accepts `[project]` as an optional positional argument, and the remaining commands accept `-p / --project <name>` (falling back to `"default"` in `~/.config/egit/config.json`).
+All `egit` commands accept `-f / --force` to override standard local safety checks and `-ff / --dangerous-force` to override active lock or transaction checks. `create` and `bootstrap` take `<project>` as a required first positional argument, `open` accepts `[project]` as an optional positional argument, and the remaining commands accept `-p / --project <name>`. When `-p` is omitted, `fetch`, `push`, `dirty`, and `write` first try to infer the project from the current working directory (e.g., when run inside a project's `working` directory) before falling back to `"default"` in `~/.config/egit/config.json`.
 
 ### `egit status [--remote]`
 Inspects local mount, lock, and Git states without touching the network by default.

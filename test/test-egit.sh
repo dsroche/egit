@@ -6,6 +6,7 @@ shopt -s nullglob
 testdir=$(dirname "$(readlink -f "$0")")
 
 export PATH="$testdir/tbin:$PATH"
+export PYTHONPATH="$testdir/..${PYTHONPATH:+:$PYTHONPATH}"
 
 rm -f "$testdir/temp"
 tmpdir=$(mktemp -d --tmpdir egit_test_XXXXXXXX)
@@ -127,8 +128,8 @@ printf '%s\n' "$PASS" | python3 -m egit.egit open
 printf '%s\n' "$PASS" | python3 -m egit.egit bootstrap copy servername remfold
 diff -s "$plain_repo/f0" "$copy_repo/f0"
 
-# 6. Dirty / Write workflow and remote lock contention
-python3 -m egit.egit dirty -p copy
+# 6. Dirty / Write workflow and remote lock contention (inferring project 'copy' from cwd)
+(cd "$copy_repo" && python3 -m egit.egit dirty)
 status_out=$(python3 -m egit.egit status -p copy)
 [[ "$status_out" == *"EDITING"* ]]
 
@@ -156,13 +157,13 @@ echo "nested" >"$copy_repo/fold/er/f1"
 git -C "$copy_repo" add fold/er/f1
 git -C "$copy_repo" commit -m "Add nested folder and f1"
 git -C "$copy_repo" push
-python3 -m egit.egit write -p copy
+(cd "$copy_repo/fold/er" && python3 -m egit.egit write)
 
 # 7. Detect upstream drift on 'plain', fetch without merging via 'fetch', then pull via 'open'
 drift_out=$(python3 -m egit.egit status --remote -p plain)
 [[ "$drift_out" == *"DRIFT DETECTED"* ]]
 
-python3 -m egit.egit fetch -p plain
+(cd "$plain_repo" && python3 -m egit.egit fetch)
 status_out=$(python3 -m egit.egit status -p plain)
 [[ "$status_out" == *"Behind"* ]]
 if [[ -e "$plain_repo/fold/er/f1" ]]; then
@@ -181,7 +182,7 @@ diff -s "$plain_repo/fold/er/f1" "$copy_repo/fold/er/f1"
 echo "updated by copy" >"$copy_repo/f0"
 git -C "$copy_repo" add f0
 git -C "$copy_repo" commit -m "Update f0 on copy"
-python3 -m egit.egit push -p copy
+(cd "$copy_repo" && python3 -m egit.egit push)
 
 echo "added by plain" >"$plain_repo/f2"
 git -C "$plain_repo" add f2

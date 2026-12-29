@@ -147,9 +147,42 @@ def register_project_in_config(
     save_global_config(config)
     return get_project_paths(project_name, config)
 
-def resolve_single_project(args: EgitArgs, config: GlobalConfig) -> tuple[str, ProjectPaths]:
+def guess_project_from_cwd(config: GlobalConfig) -> str | None:
+    """Tries to determine the target project from the current working directory."""
+    try:
+        cwd: Path = Path.cwd()
+        cwd_resolved: Path = cwd.resolve()
+    except OSError:
+        return None
+
+    for project_name in config.get("projects", {}):
+        paths: ProjectPaths = get_project_paths(project_name, config)
+        candidate_dirs: tuple[Path, ...] = (
+            paths["working_plain"],
+            paths["staging_plain"],
+            RUN_DIR / project_name,
+            paths["working_cipher"],
+            paths["staging_locksync"],
+            paths["working_cipher"].parent,
+        )
+        for candidate in candidate_dirs:
+            try:
+                if cwd.is_relative_to(candidate) or cwd_resolved.is_relative_to(candidate.resolve()):
+                    return project_name
+            except OSError:
+                continue
+
+    return None
+
+def resolve_single_project(
+    args: EgitArgs, config: GlobalConfig, *, guess_from_cwd: bool = False
+) -> tuple[str, ProjectPaths]:
     """Helper to resolve the target project for commands that require exactly one."""
-    project_name: str | None = args.project or config.get("default")
+    project_name: str | None = args.project
+    if not project_name and guess_from_cwd:
+        project_name = guess_project_from_cwd(config)
+    if not project_name:
+        project_name = config.get("default")
     if not project_name:
         raise EgitError("No default project set and no --project specified.")
 
@@ -1084,7 +1117,7 @@ def main() -> None:
     project_parser = argparse.ArgumentParser(add_help=False, parents=[common_parser])
     project_parser.add_argument(
         "-p", "--project", type=str, default=argparse.SUPPRESS,
-        help="Specify project name (overrides default)",
+        help="Specify project name (overrides current directory / default)",
     )
 
     parser = argparse.ArgumentParser(
@@ -1132,7 +1165,8 @@ def main() -> None:
         elif args.command == "bootstrap":
             handle_bootstrap(args, config)
         else:
-            project_name, paths = resolve_single_project(args, config)
+            guess_cwd: bool = args.command in {"fetch", "push", "dirty", "write"}
+            project_name, paths = resolve_single_project(args, config, guess_from_cwd=guess_cwd)
             if args.command == "open":
                 handle_open(args, project_name, paths)
             elif args.command == "fetch":
