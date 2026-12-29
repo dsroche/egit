@@ -1,25 +1,28 @@
-# egit — Encrypted Git Vault Manager
+# egit & locksync — Encrypted Git Vault Manager
 
-`egit` is a self-hosted, single-script tool for managing encrypted Git repositories synchronized across personal machines via an untrusted or semi-trusted SSH server.
+This package provides two layered command-line tools for managing encrypted data and Git repositories across personal machines via an untrusted or semi-trusted SSH server:
 
-The server only ever sees `gocryptfs` ciphertext and an atomic lock directory; it never holds keys, mounts the filesystem, or runs `git`. Locally, plaintext mounts live under `$XDG_RUNTIME_DIR` (`/run/user/$UID`), and cryptographic keys are nested so a human passphrase unlocks the local working environment, which in turn holds a high-entropy random keyfile for the shared bare repository.
+1. **`locksync`**: A general-purpose, strict lock-based folder synchronization utility using `ssh` and `rsync`. It enforces a single-writer / safe-reader discipline via atomic remote `mkdir` locks and local read-only (`chmod a-w`) permissions when idle.
+2. **`egit`**: An encrypted Git vault manager built on top of `gocryptfs`, `git`, and `locksync`.
+
+The remote SSH server only ever sees `gocryptfs` ciphertext and a `locksync` lock directory; it never holds keys, mounts a filesystem, or runs `git`. Locally, plaintext mounts live in RAM under `$XDG_RUNTIME_DIR` (`/run/user/$UID`), and cryptographic keys are nested so a human passphrase unlocks your machine-local working environment, which in turn holds a high-entropy random keyfile for the shared bare staging repository.
 
 ---
 
 ## Goals & Design Principles
 
-* **Zero plaintext on the remote server:** The remote host acts strictly as a dumb storage target for `rsync` and atomic directory locks over SSH.
-* **Key isolation (nested trust):** Each machine's local **Working** container uses its own `gocryptfs` master key protected by your passphrase. Inside that container lives a random 256-bit passphrase file used to unlock the shared **Staging** bare repository.
-* **Decoupled sync boundary:** `rsync` never runs against an active working tree or a mounted writable FUSE filesystem. All Git pushes go to a local bare **Staging** repo first, which is unmounted to flush writes before syncing ciphertext to the server.
-* **Flaky-network resilience:** Remote locking uses atomic `mkdir` operations over SSH with persistent metadata (`READ` vs. `DIRTY`) rather than ephemeral connection-bound locks, preventing silent corruption if a connection drops mid-sync.
-* **Fail-safe recovery:** Unexpected states (diverged Git history, interrupted pushes, existing remote locks) halt cleanly with a clear explanation rather than guessing. Low-level primitives (`dirty`, `write`) and `--force` overrides let you inspect and finish transactions manually.
-* **Zero external Python dependencies:** Written in strictly typed Python (3.12+) using only the standard library, driving standard Linux tools (`gocryptfs`, `fusermount`, `git`, `ssh`, `rsync`).
+* **Zero plaintext on the remote server:** The remote host acts strictly as a storage target for `rsync` and atomic directory locks over SSH.
+* **Key isolation (nested trust):** Each machine's local **Working** container uses its own `gocryptfs` master key protected by your human passphrase. Inside that container lives a random 256-bit passphrase file (`.staging_passphrase`) used to unlock the shared **Staging** bare repository.
+* **Decoupled sync boundary:** `rsync` never runs against an active working tree or a mounted writable FUSE filesystem. All Git pushes go to a local bare **Staging** repo first, which is unmounted to flush FUSE writes before `locksync` syncs its ciphertext to the server.
+* **Enforced read-only idle state:** Whenever a `locksync` folder is not actively syncing or locked for editing, write permissions (`chmod -R a-w`) are stripped from its `data/` directory on disk.
+* **Flaky-network resilience:** Remote locking uses atomic `mkdir` operations over SSH with persistent JSON metadata (`lock/info.txt` matching local `SYNCING` or `EDITING` state files) rather than ephemeral connection-bound locks, preventing silent corruption if a connection drops mid-sync.
+* **Transparent, standard-tool recovery:** Every state transition uses plain JSON files, filesystem permissions, `gocryptfs`, `git`, `ssh`, and `rsync`. If anything breaks, you can inspect and recover the entire system using standard Linux CLI tools (see [Manual Recovery & Emergency Playbook](#part-3-manual-recovery--emergency-playbook)).
 
 ---
 
 ## Architecture & Directory Layout
 
-For a project named `passwords`, files are organized across three tiers: XDG configuration/data on local disk, volatile mountpoints in `$XDG_RUNTIME_DIR`, and the remote SSH directory.
+For an `egit` project named `passwords`, files are organized across three tiers: XDG configuration/data on local disk, volatile mountpoints in `$XDG_RUNTIME_DIR`, and the remote SSH directory.
 
 ### 1. Local Disk (Unencrypted Config & Encrypted Backends)
 
@@ -30,10 +33,14 @@ For a project named `passwords`, files are organized across three tiers: XDG con
 ~/.local/share/egit/vaults/passwords/  # Default ciphertext_dir ($XDG_DATA_HOME)
 ├── working/                           # gocryptfs ciphertext (unlocked by user passphrase)
 │   ├── gocryptfs.conf
+│   ├── gocryptfs.diriv
 │   └── ...
-└── staging/                           # gocryptfs ciphertext (unlocked by nested keyfile)
-    ├── gocryptfs.conf
-    └── ...
+└── staging/                           # locksync folder managing staging ciphertext
+    ├── EDITING (or SYNCING)           # Present ONLY while a locksync lock is held
+    └── data/                          # gocryptfs ciphertext (unlocked by .staging_passphrase)
+        ├── gocryptfs.conf             # Kept chmod a-w when no lock is active
+        ├── gocryptfs.diriv
+        └── ...
 ```
 
 **Global configuration (`~/.config/egit/config.json`):**
@@ -52,20 +59,17 @@ For a project named `passwords`, files are organized across three tiers: XDG con
 
 ```text
 /run/user/$UID/egit/passwords/         # Base runtime mount directory ($XDG_RUNTIME_DIR)
-├── working/                           # Mounted R/W during an open session
+├── working/                           # working/ ciphertext mounted R/W during an open session
 │   ├── .egit.json                     # Encrypted per-repo remote settings
-│   ├── .staging_passphrase            # Random keyfile used to mount staging/
-│   ├── DIRTY_STAGING                  # Present ONLY while staging is open for writing
-│   └── repo/                          # Actual checked-out Git working tree
-│       ├── .git/                      # 'origin' points to ../../staging
-│       ├── README.md
-│       ├── egit.py                    # Self-hosted copy of the script
+│   ├── .staging_passphrase            # Random keyfile used to mount staging/data/
+│   └── repo/                          # Checked-out Git working tree
+│       ├── .git/                      # 'origin' points to /run/user/$UID/egit/passwords/staging
 │       └── ...                        # Your tracked files
-└── staging/                           # Bare Git repository (Mounted RO during normal use)
-    ├── HEAD
+└── staging/                           # staging/data/ ciphertext mounted RO (or R/W during push/dirty)
+    ├── HEAD                           # Bare Git repository
+    ├── config
     ├── objects/
-    ├── refs/
-    └── ...
+    └── refs/
 ```
 
 **Local repository configuration (`working/.egit.json`):**
@@ -77,69 +81,283 @@ For a project named `passwords`, files are organized across three tiers: XDG con
 }
 ```
 
-Keeping `repo/` as a subdirectory inside `working/` ensures `.egit.json`, `.staging_passphrase`, and `DIRTY_STAGING` sit outside the Git working tree and cannot be accidentally committed.
+Keeping `repo/` as a subdirectory inside `working/` ensures `.egit.json` and `.staging_passphrase` sit outside the Git working tree and cannot be accidentally committed. Because `egit` stores `remote_host` and `remote_path` inside encrypted `working/.egit.json`, it drives `locksync` without writing an unencrypted `locksync.json` inside `staging/`.
 
 ### 3. Remote Server (SSH Target)
 
 ```text
-/var/git/passwords/                    # remote_path on remote_host
-├── staging/                           # Exact rsync mirror of local staging/ ciphertext
+/var/git/passwords/                    # remote_path (remote_dir in locksync)
+├── data/                              # Exact rsync mirror of local staging/data/ ciphertext
 │   ├── gocryptfs.conf
+│   ├── gocryptfs.diriv
 │   └── ...
-└── lock/                              # Present ONLY during active remote reads/writes
-    └── info                           # e.g., "state=DIRTY host=thinkpad timestamp=1735430000"
+└── lock/                              # Present ONLY during active locksync operations
+    └── info.txt                       # JSON copy of the lock holder's SYNCING or EDITING file
+```
+
+**Lock metadata format (`staging/SYNCING`, `staging/EDITING`, and remote `lock/info.txt`):**
+```json
+{
+    "lock_type": "read-write",
+    "hostname": "thinkpad",
+    "ip": "192.0.2.10",
+    "timestamp": "2026-12-28T15:04:05.123456+00:00"
+}
 ```
 
 ---
 
-## Command Reference & Workflows
+## Part 1: `locksync` — Lock-Based Folder Synchronization
 
-All commands accept `-p / --project <name>` (falling back to `"default"` in `config.json`) and `-f / --force` to override non-fatal safety stops when you know it is safe to proceed.
+`locksync` can be used standalone on any directory or as the underlying synchronization engine for `egit`'s `staging/` directory.
+
+### Standalone Directory Layout
+
+When used directly from the CLI without `--no-config`, a `locksync` folder `<local_folder>` contains:
+
+```text
+<local_folder>/
+├── locksync.json                      # Saved remote_server and remote_dir
+├── EDITING (or SYNCING)               # Present only while holding a remote lock
+└── data/                              # Actual synchronized files (chmod a-w when idle)
+```
+
+**`locksync.json` format:**
+```json
+{
+    "remote_server": "user@server.example.com",
+    "remote_dir": "/path/on/remote"
+}
+```
+
+### `locksync` State Machine
+
+| Local State | State File | `data/` Permissions | Remote `lock/info.txt` `lock_type` | Meaning |
+| :--- | :--- | :--- | :--- | :--- |
+| `NONE` | *(none)* | Read-Only (`a-w`) | *(no `lock/` dir)* | Idle; safe at rest. |
+| `SYNCING` | `SYNCING` | Writable (`u+w`) | `"read-only"` | Transient state while downloading via `rsync`. |
+| `EDITING` | `EDITING` | Writable (`u+w`) | `"read-write"` | Locked for local modifications until `save`. |
+
+### `locksync` Command Reference
+
+```text
+locksync <command> [local_folder] [remote_server] [remote_dir] [-f/--force] [-n/--no-config]
+```
+
+If `local_folder` is omitted on `sync`, `edit`, or `save`, `locksync` searches the current working directory and its parents for `locksync.json`.
+
+* **`locksync create <local_folder> <remote_server> <remote_dir>`**
+  1. Creates `<local_folder>/data` locally and `<remote_dir>/data` on the remote server via SSH.
+  2. Strips write permissions (`chmod -R a-w <local_folder>/data`).
+  3. Writes `<local_folder>/locksync.json` (unless `-n / --no-config` is passed).
+* **`locksync add <local_folder> <remote_server> <remote_dir>`**
+  1. Creates `<local_folder>/data` locally and verifies `<remote_dir>` exists on the server.
+  2. Acquires a `"read-only"` lock (creates remote `<remote_dir>/lock`, writes local `SYNCING`, uploads to `<remote_dir>/lock/info.txt`).
+  3. Sets `chmod -R u+w <local_folder>/data` and runs `rsync -avz -s --delete <remote_server>:<remote_dir>/data/ <local_folder>/data/`.
+  4. Verifies and releases the remote lock (`rm -rf <remote_dir>/lock`), removes `SYNCING`, sets `chmod -R a-w <local_folder>/data`, and saves `locksync.json` (unless `-n`).
+* **`locksync sync [local_folder]`**
+  1. Acquires a `"read-only"` lock (`SYNCING`).
+  2. Sets `chmod -R u+w data/`, `rsync`s `<remote_dir>/data/` down to local `data/`, and releases the lock (restoring `chmod -R a-w data/` and deleting `SYNCING`).
+* **`locksync edit [local_folder]`**
+  1. Acquires a `"read-only"` lock (`SYNCING`), sets `chmod -R u+w data/`, and `rsync`s `<remote_dir>/data/` down to local `data/` so you start with the latest upstream files.
+  2. Verifies the remote lock is still yours, then **upgrades** it in place to `"read-write"`: replaces local `SYNCING` with `EDITING` and overwrites remote `lock/info.txt`.
+  3. Leaves `data/` writable (`u+w`) and the remote lock held so you can modify files in `data/`.
+* **`locksync save [local_folder]`**
+  1. Verifies local `EDITING` matches remote `<remote_dir>/lock/info.txt` (halting if another machine broke your lock).
+  2. Runs `rsync -avz -s --delete <local_folder>/data/ <remote_server>:<remote_dir>/data/`.
+  3. If `rsync` succeeds, removes remote `<remote_dir>/lock`, sets `chmod -R a-w <local_folder>/data`, and removes local `EDITING`.
+
+---
+
+## Part 2: `egit` — Encrypted Git Vault Manager
+
+All `egit` commands accept `-p / --project <name>` (falling back to `"default"` in `~/.config/egit/config.json`) and `-f / --force` to override non-fatal safety checks.
 
 ### `egit status [--remote]`
-Inspects local mount states without touching the network by default.
-* **Without `-p`:** Displays a summary table of all configured projects showing whether `working` is mounted, whether `staging` is unmounted / `RO` / `R/W`, and whether `DIRTY_STAGING` is set (when `working` is mounted).
-* **With `--remote`:** Connects via SSH (requires `working` to be mounted so `.egit.json` is readable) to check if `lock/` exists on the server and runs `rsync --dry-run` to detect ciphertext drift between the server and local `staging`.
+Inspects local mount and lock states without touching the network by default.
+* **Without `-p`:** Displays a table of all configured projects showing:
+  * `WORKING`: `Unmounted`, `Mounted (R/W)`, or `Mounted (RO)`
+  * `STAGING`: `Unmounted`, `Mounted (RO)`, or `Mounted (R/W)`
+  * `STATE`: `CLEAN` (`NONE`), `DIRTY` (`staging/EDITING` or `staging/SYNCING` exists), or `UNKNOWN`
+* **With `--remote`:** Connects via SSH (requires `working` to be mounted so `.egit.json` is readable) to inspect `<remote_path>/lock/info.txt` and runs `rsync -ani --delete` between `<remote_host>:<remote_path>/data/` and local `staging/data/` to detect ciphertext drift.
 
 ### `egit create -p <project>`
 Initializes a brand-new encrypted project from scratch and leaves it open.
-1. Prompts for `remote_host` and `remote_path`, verifying over SSH that `remote_path` does not already exist.
-2. Registers the project in `~/.config/egit/config.json`.
-3. Initializes `working` ciphertext with `gocryptfs -init` (prompting for your master passphrase) and mounts it R/W.
-4. Generates `.staging_passphrase` (256-bit random hex) and `.egit.json`, initializes `working/repo/` with Git, adds `README.md` and `egit.py`, and creates the initial commit.
-5. Initializes `staging` ciphertext using `.staging_passphrase`, mounts it R/W, and initializes a bare Git repository inside it.
-6. Creates `<remote_path>/staging` on the server, acquires the remote lock (`state=DIRTY`), touches `DIRTY_STAGING`, and pushes `main` from `working/repo` to `staging`.
-7. Runs the `write` finalizer: unmounts `staging` (flushing FUSE caches), `rsync`s `staging` ciphertext to the server, clears `DIRTY_STAGING`, releases the remote lock, and remounts `staging` Read-Only (`-ro`).
+1. Prompts for `remote_host` and `remote_path`, and registers the project in `~/.config/egit/config.json`.
+2. Initializes `working/` ciphertext with `gocryptfs -init` (prompting for your master passphrase) and mounts it R/W at `/run/user/$UID/egit/<project>/working`.
+3. Generates `.staging_passphrase` (256-bit random key) and `.egit.json` inside `working/`, initializes `working/repo/` with `git init`, and creates the initial commit.
+4. Uses `LockSync.create()` and `LockSync.edit()` on `staging/` to initialize `<remote_path>/data`, acquire the remote `"read-write"` lock (`staging/EDITING`), and make `staging/data/` writable.
+5. Initializes `staging/data/` ciphertext with `gocryptfs -init -passfile working/.staging_passphrase`, mounts it R/W at `/run/user/$UID/egit/<project>/staging`, runs `git init --bare`, adds `origin` in `working/repo/`, and pushes `main` to `staging`.
+6. Finishes via the `write` workflow: unmounts `staging` R/W (flushing FUSE caches), runs `LockSync.save()` (uploading `staging/data/` ciphertext to `<remote_path>/data/`, releasing the remote lock, setting `staging/data/` `a-w`, and clearing `staging/EDITING`), and remounts `staging` Read-Only (`-ro`).
 
 ### `egit bootstrap -p <project>`
 Sets up an existing remote project on a second machine.
-1. Prompts for `remote_host`, `remote_path`, and the project's `.staging_passphrase` (transferred out-of-band from an existing machine).
-2. Acquires the remote lock (`state=READ`), `rsync`s remote `staging/` ciphertext down to local `staging/`, and immediately releases the remote lock.
-3. Initializes a fresh machine-local `working` `gocryptfs` directory (with your chosen passphrase for this machine), mounts it R/W, and writes `.egit.json` and `.staging_passphrase`.
-4. Mounts `staging` Read-Only using `.staging_passphrase` and clones `staging` into `working/repo/`.
+1. Prompts for `remote_host`, `remote_path`, and the project's `.staging_passphrase` (copied from an existing machine).
+2. Registers the project in `~/.config/egit/config.json`.
+3. Runs `LockSync.add()` on `staging/` to acquire a temporary `"read-only"` lock, `rsync` `<remote_path>/data/` down into `staging/data/`, release the remote lock, and set `staging/data/` `a-w`.
+4. Initializes a machine-local `working/` `gocryptfs` vault (prompting for your passphrase for this machine), mounts it R/W, and writes `.egit.json` and `.staging_passphrase`.
+5. Mounts `staging/data/` Read-Only (`-ro`) at `/run/user/$UID/egit/<project>/staging` using `.staging_passphrase` and clones it into `working/repo/`.
 
 ### `egit open`
 Starts a working session and fetches upstream updates.
-1. Mounts `working` R/W if not already mounted (prompting for your passphrase).
-2. Verifies `DIRTY_STAGING` is not present (halts unless `-f` is passed).
-3. Acquires the remote lock (`state=READ`), `rsync`s remote `staging/` down to local `staging/` (unmounting local `staging` first if it was already mounted RO), and **immediately releases the remote lock**.
-4. Mounts `staging` Read-Only using `.staging_passphrase`.
+1. Mounts `working/` R/W if not already mounted (prompting for your passphrase).
+2. Verifies `staging/` has no active `EDITING` or `SYNCING` lock state (halts unless `-f` is passed).
+3. Unmounts `staging` if currently mounted, runs `LockSync.sync()` to pull the latest `<remote_path>/data/` ciphertext down into `staging/data/` under a `"read-only"` lock, and immediately releases the remote lock.
+4. Mounts `staging/data/` Read-Only (`-ro`) at `/run/user/$UID/egit/<project>/staging` using `.staging_passphrase`.
 5. Runs `git fetch origin` inside `working/repo/`, followed by `git merge --ff-only`. If histories have diverged, warns you and leaves both mounts active so you can merge or rebase inside `working/repo/`.
 
 ### `egit push`
 Publishes committed local work to the remote server. Composed of `dirty` + `git push` + `write`:
 1. Verifies `working` is mounted and `working/repo` has commits ready to push.
-2. **Prep (`egit dirty`):** Unmounts `staging` (if RO), acquires the remote lock (`state=DIRTY`), `rsync`s remote `staging/` down to local `staging/` (catching any upstream pushes made since `open`), sets `DIRTY_STAGING`, and mounts `staging` R/W.
+2. **Prep (`egit dirty`):** Unmounts `staging` (if mounted RO), runs `LockSync.edit()` (acquiring the remote `"read-write"` lock, syncing any upstream `<remote_path>/data/` changes down into `staging/data/`, setting `staging/EDITING`, and making `staging/data/` `u+w`), and mounts `staging/data/` R/W at `/run/user/$UID/egit/<project>/staging`.
 3. **Git Push:** Runs `git push` from `working/repo` to `staging`.
-   * *If `git push` fails (e.g., non-fast-forward):* Halts immediately without unmounting or unlocking. You can resolve the divergence in `working/repo`, run `git push` manually against the R/W `staging` remote, and finish with `egit write`.
-4. **Finalize (`egit write`):** Unmounts `staging` R/W to flush all ciphertext to disk, `rsync`s local `staging/` ciphertext up to the remote server, deletes `DIRTY_STAGING`, releases the remote lock, and remounts `staging` Read-Only.
+   * *If `git push` fails (e.g., non-fast-forward):* Halts immediately without unmounting or unlocking. You can resolve the divergence in `working/repo`, run `git push` manually against the R/W `staging` mount, and finish with `egit write`.
+4. **Finalize (`egit write`):** Unmounts `staging` R/W to flush all ciphertext to disk, runs `LockSync.save()` to `rsync` `staging/data/` up to `<remote_path>/data/`, releases the remote lock, sets `staging/data/` `a-w`, clears `staging/EDITING`, and remounts `staging` Read-Only (`-ro`).
 
 ### `egit dirty` & `egit write`
 Low-level recovery and manual transaction commands.
-* **`egit dirty`:** Acquires the remote `DIRTY` lock, syncs remote `staging` ciphertext down, sets `DIRTY_STAGING`, and mounts `staging` R/W so you can perform manual Git operations (force-pushes, branch pruning, history repairs) against `origin`.
-* **`egit write`:** Verifies `DIRTY_STAGING` is set (and we hold the remote lock), unmounts `staging` R/W, `rsync`s ciphertext up to the remote, removes `DIRTY_STAGING`, releases the remote lock, and remounts `staging` RO.
+* **`egit dirty`:** Unmounts `staging` (if RO), runs `LockSync.edit()` on `staging/`, and mounts `staging/data/` R/W so you can perform manual Git operations (force-pushes, branch pruning, history repairs) against `origin`.
+* **`egit write`:** Verifies `staging/EDITING` is active, unmounts `staging` R/W, runs `LockSync.save()` to upload `staging/data/` and release the lock, and remounts `staging/data/` RO.
 
 ### `egit close`
 Ends a session and clears plaintext mounts from RAM.
-1. Checks for `DIRTY_STAGING` (and optionally uncommitted Git changes). If `DIRTY_STAGING` exists, refuses to unmount and warns that a transaction/remote lock is still active unless `-f / --force` is specified.
-2. Unmounts `staging` and `working` via `fusermount -u`.
+1. Verifies `staging` is not in the `EDITING` or `SYNCING` state (and checks for uncommitted Git changes in `working/repo`). Refuses to close if a transaction is open unless `-f / --force` is specified.
+2. Unmounts `/run/user/$UID/egit/<project>/staging` and `/run/user/$UID/egit/<project>/working` via `fusermount -u`.
+
+---
+
+## Part 3: Manual Recovery & Emergency Playbook
+
+If `egit` or `locksync` is unavailable, interrupted mid-operation, or in a wedged state, you can inspect and recover everything using standard Linux tools (`gocryptfs`, `fusermount`, `chmod`, `rsync`, `ssh`, `git`).
+
+In the examples below, assume:
+* Project name: `passwords`
+* Local vault path: `VAULT=~/.local/share/egit/vaults/passwords`
+* Runtime mount path: `RUN=/run/user/$(id -u)/egit/passwords`
+* Remote SSH target: `REMOTE_HOST=user@server.example.com`, `REMOTE_DIR=/var/git/passwords`
+
+### Scenario 1: Manually Mount and Inspect Vaults Locally
+
+To decrypt and access your local `working` and `staging` repositories without `egit`:
+
+```bash
+VAULT=~/.local/share/egit/vaults/passwords
+RUN=/run/user/$(id -u)/egit/passwords
+mkdir -p "$RUN/working" "$RUN/staging"
+
+# 1. Mount working/ R/W (will prompt for your human passphrase)
+gocryptfs "$VAULT/working" "$RUN/working"
+
+# 2. Inspect remote configuration and Git working tree
+cat "$RUN/working/.egit.json"
+git -C "$RUN/working/repo" status
+
+# 3. Mount staging/data/ Read-Only using the nested keyfile
+gocryptfs -ro -passfile "$RUN/working/.staging_passphrase" \
+  "$VAULT/staging/data" "$RUN/staging"
+
+# 4. Inspect the bare staging repo
+git -C "$RUN/staging" log --oneline --graph --all
+```
+
+To cleanly unmount when finished:
+```bash
+fusermount -u "$RUN/staging"
+fusermount -u "$RUN/working"
+```
+
+### Scenario 2: Recover from an Interrupted `edit` / `dirty` / `push`
+
+If a connection dropped or a process crashed while `locksync` or `egit` was holding a lock:
+
+1. **Check local and remote lock state:**
+   ```bash
+   # Check local locksync state files:
+   cat "$VAULT/staging/EDITING" "$VAULT/staging/SYNCING" 2>/dev/null
+
+   # Check remote lock file:
+   ssh "$REMOTE_HOST" "cat '$REMOTE_DIR/lock/info.txt'"
+   ```
+
+2. **If `staging` is mounted R/W and you want to ABORT local staging changes and reset to the remote server's state:**
+   ```bash
+   # 1. Unmount staging if mounted
+   fusermount -u "$RUN/staging" 2>/dev/null || true
+
+   # 2. Make local staging/data writable and pull fresh ciphertext from remote
+   chmod -R u+w "$VAULT/staging/data"
+   rsync -avz -s --delete "$REMOTE_HOST:$REMOTE_DIR/data/" "$VAULT/staging/data/"
+
+   # 3. Re-lock local permissions and remove local & remote lock files
+   chmod -R a-w "$VAULT/staging/data"
+   rm -f "$VAULT/staging/EDITING" "$VAULT/staging/SYNCING"
+   ssh "$REMOTE_HOST" "rm -rf '$REMOTE_DIR/lock'"
+   ```
+
+3. **If you already pushed good commits to `staging` and want to FINISH uploading them to the server manually:**
+   ```bash
+   # 1. Unmount staging first so gocryptfs flushes all ciphertext!
+   fusermount -u "$RUN/staging"
+
+   # 2. Verify you still own the remote lock (compare output with local EDITING)
+   cat "$VAULT/staging/EDITING"
+   ssh "$REMOTE_HOST" "cat '$REMOTE_DIR/lock/info.txt'"
+
+   # 3. Rsync local staging/data/ ciphertext up to the remote server
+   rsync -avz -s --delete "$VAULT/staging/data/" "$REMOTE_HOST:$REMOTE_DIR/data/"
+
+   # 4. Release the remote lock, restore read-only permissions, and clear EDITING
+   ssh "$REMOTE_HOST" "rm -rf '$REMOTE_DIR/lock'"
+   chmod -R a-w "$VAULT/staging/data"
+   rm -f "$VAULT/staging/EDITING" "$VAULT/staging/SYNCING"
+   ```
+
+### Scenario 3: Manually Push Local `working/repo` Commits to the Server
+
+If you need to perform a full push cycle manually without `egit` or `locksync`:
+
+```bash
+# 1. Ensure staging is unmounted before touching ciphertext
+fusermount -u "$RUN/staging" 2>/dev/null || true
+
+# 2. Acquire the remote lock atomically (fails if directory already exists)
+ssh "$REMOTE_HOST" "mkdir '$REMOTE_DIR/lock'"
+
+# 3. Sync remote ciphertext down first so staging is up to date
+chmod -R u+w "$VAULT/staging/data"
+rsync -avz -s --delete "$REMOTE_HOST:$REMOTE_DIR/data/" "$VAULT/staging/data/"
+
+# 4. Mount staging R/W and push from working/repo
+gocryptfs -passfile "$RUN/working/.staging_passphrase" \
+  "$VAULT/staging/data" "$RUN/staging"
+git -C "$RUN/working/repo" push origin main
+
+# 5. Unmount staging to flush FUSE buffers before rsyncing
+fusermount -u "$RUN/staging"
+
+# 6. Sync ciphertext up to remote, lock down local permissions, and unlock remote
+rsync -avz -s --delete "$VAULT/staging/data/" "$REMOTE_HOST:$REMOTE_DIR/data/"
+chmod -R a-w "$VAULT/staging/data"
+ssh "$REMOTE_HOST" "rm -rf '$REMOTE_DIR/lock'"
+```
+
+### Scenario 4: Disaster Recovery from Only the Remote Server
+
+If your local machine is lost and you only have the remote SSH directory (`$REMOTE_DIR/data/`) and a backup of `.staging_passphrase`:
+
+```bash
+mkdir -p ~/recovery/cipher ~/recovery/plain ~/recovery/repo
+
+# 1. Download the encrypted bare repository from the server
+rsync -avz -s "$REMOTE_HOST:$REMOTE_DIR/data/" ~/recovery/cipher/
+
+# 2. Mount the ciphertext Read-Only using your saved .staging_passphrase
+gocryptfs -ro -passfile /path/to/.staging_passphrase \
+  ~/recovery/cipher ~/recovery/plain
+
+# 3. Clone the decrypted bare repository into a normal Git working tree
+git clone ~/recovery/plain ~/recovery/repo
+
+# 4. Unmount the recovery mount
+fusermount -u ~/recovery/plain
+```
