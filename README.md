@@ -227,7 +227,7 @@ If `local_folder` is omitted on `sync`, `edit`, or `save`, `locksync` searches t
 * **`locksync add <local_folder> <remote_server> <remote_dir>`**
   1. Creates `<local_folder>/data` locally and verifies `<remote_dir>` exists on the server.
   2. Acquires a `"read-only"` lock (creates remote `<remote_dir>/lock`, writes local `SYNCING`, uploads to `<remote_dir>/lock/info.txt`).
-  3. Sets `chmod -R u+w <local_folder>/data` and runs `rsync -avzc -s --delete <remote_server>:<remote_dir>/data/ <local_folder>/data/`.
+  3. Sets `chmod -R u+w <local_folder>/data` and runs `rsync -ac -s --delete <remote_server>:<remote_dir>/data/ <local_folder>/data/`.
   4. Verifies and releases the remote lock (`rm -rf <remote_dir>/lock`), removes `SYNCING`, sets `chmod -R a-w <local_folder>/data`, and saves `locksync.json` (unless `-n`).
 * **`locksync sync [local_folder]`**
   1. Acquires a `"read-only"` lock (`SYNCING`).
@@ -237,7 +237,7 @@ If `local_folder` is omitted on `sync`, `edit`, or `save`, `locksync` searches t
   2. Leaves `data/` writable (`u+w`) and the remote lock held so you can modify files in `data/`.
 * **`locksync save [local_folder]`**
   1. Verifies local `EDITING` matches remote `<remote_dir>/lock/info.txt` (halting if another machine broke your lock).
-  2. Runs `rsync -avzc -s --delete <local_folder>/data/ <remote_server>:<remote_dir>/data/`.
+  2. Runs `rsync -ac -s --delete <local_folder>/data/ <remote_server>:<remote_dir>/data/`.
   3. If `rsync` succeeds, removes remote `<remote_dir>/lock`, sets `chmod -R a-w <local_folder>/data`, and removes local `EDITING`.
 
 ---

@@ -461,14 +461,7 @@ def find_keyring_key(project_name: str) -> str | None:
     if res.returncode != 0:
         return None
     key_id: str = res.stdout.strip()
-    if not key_id:
-        return None
-    subprocess.run(
-        ["keyctl", "setperm", key_id, "0x3f3f0000"],
-        capture_output=True,
-        text=True,
-    )
-    return key_id
+    return key_id or None
 
 def cache_passphrase(project_name: str, passphrase: str) -> str:
     """Stores the project passphrase in the Linux user keyring (@u) and returns its key ID."""
@@ -723,23 +716,13 @@ def get_mount_state(mount_point: Path) -> str:
     if not os.path.ismount(mount_point):
         return "Unmounted"
 
-    # Parse /proc/mounts to find the specific mount options
     try:
-        with open("/proc/mounts", "r") as f:
-            for line in f:
-                parts: list[str] = line.split()
-                if len(parts) >= 4:
-                    # /proc/mounts replaces spaces with \040
-                    mpt: str = parts[1].replace("\\040", " ")
-                    if mpt == str(mount_point.resolve()):
-                        opts: list[str] = parts[3].split(",")
-                        if "ro" in opts:
-                            return "Mounted (RO)"
-                        return "Mounted (R/W)"
-    except Exception:
-        pass
-
-    return "Mounted (???)"
+        st = os.statvfs(mount_point)
+        if st.f_flag & os.ST_RDONLY:
+            return "Mounted (RO)"
+        return "Mounted (R/W)"
+    except OSError:
+        return "Mounted (???)"
 
 def get_locksync(paths: ProjectPaths, local_config: LocalConfig, *, force: bool = False) -> LockSync:
     """Creates a LockSync instance for the project's staging directory."""

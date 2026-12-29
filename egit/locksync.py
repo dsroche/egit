@@ -121,7 +121,7 @@ class RemoteClient:
         local = f"{self.local_data_path}/"
         remote = f"{self.remote_server}:{self.remote_data_path}/"
 
-        cmd = ["rsync", "-avzc", "-s", "--delete"]
+        cmd = ["rsync", "-ac", "-s", "--delete"]
         if direction == Direction.UP:
             cmd.extend([local, remote])
         else:
@@ -138,11 +138,18 @@ class RemoteClient:
         return res.returncode == 0
 
     def initialize_remote(self, force: bool) -> None:
+        q_dir = shlex.quote(self.remote_dir)
+        q_data = shlex.quote(self.remote_data_path)
         if force:
-            self.run_ssh(f"mkdir -p {shlex.quote(self.remote_dir)} {shlex.quote(self.remote_data_path)}")
+            self.run_ssh(f"mkdir -p {q_dir} {q_data}")
         else:
-            # Without -p, this inherently fails if the directory already exists or parents are missing
-            self.run_ssh(f"mkdir {shlex.quote(self.remote_dir)} {shlex.quote(self.remote_data_path)}")
+            res = self.run_ssh_nocheck(f"if [ -d {q_dir} ]; then exit 2; fi; mkdir {q_dir} {q_data}")
+            if res.returncode == 2:
+                raise LockSyncError(f"Remote directory {self.remote_dir} already exists. Use --force to override.")
+            if res.returncode != 0:
+                raise LockSyncError(
+                    f"SSH command failed.\nCommand: mkdir {q_dir} {q_data}\nStdout: {res.stdout}\nStderr: {res.stderr}"
+                )
 
 @dataclass
 class LockContext:
@@ -165,6 +172,7 @@ class LockManager:
         if current_state != LocalState.NONE and not force:
             raise LockSyncError(f"Local state indicates lock exists ({current_state}). Use --force to override.")
 
+        q_dir = shlex.quote(self.remote.remote_dir)
         q_lock = shlex.quote(self.remote.remote_lock_path)
         q_info = shlex.quote(self.remote.remote_info_path)
         rm_cmd = f"rm -rf {q_lock}; " if force else ""
@@ -184,8 +192,9 @@ class LockManager:
         )
         q_template = shlex.quote(template + "\n")
 
-        # Single atomic SSH call: mkdir lock, detect client IP, write info.txt, and echo JSON
+        # Single atomic SSH call: check remote_dir, mkdir lock, detect client IP, write info.txt, and echo JSON
         cmd = (
+            f"if [ ! -d {q_dir} ]; then exit 2; fi; "
             f"{rm_cmd}"
             f"if mkdir {q_lock} 2>/dev/null; then "
             f'ip="${{SSH_CLIENT%% *}}"; [ -n "$ip" ] || ip="unknown"; '
@@ -196,6 +205,8 @@ class LockManager:
         )
 
         res = self.remote.run_ssh_nocheck(cmd)
+        if res.returncode == 2:
+            raise LockSyncError(f"Remote directory {self.remote.remote_dir} does not exist.")
         if res.returncode != 0:
             msg = "Remote lock already held!"
             remote_info_str = res.stdout.strip()
@@ -216,7 +227,7 @@ class LockManager:
 
         return LockContext(self, lock_type)
 
-    def verify_lock(self, lock_type: LockType) -> None:
+    def _check_local_lock_state(self, lock_type: LockType) -> dict[str, Any]:
         current_state = self.local_mgr.get_current_state()
 
         if lock_type == LockType.RW and current_state == LocalState.EDITING:
@@ -226,24 +237,48 @@ class LockManager:
         else:
             raise LockSyncError(f"Local state is {current_state}, unexpected for lock type {lock_type}.")
 
-        local_info = self.local_mgr.read_state_file(current_state)
-        info_res = self.remote.run_ssh_nocheck(f"cat {shlex.quote(self.remote.remote_info_path)}")
+        return self.local_mgr.read_state_file(current_state)
 
-        if info_res.returncode != 0:
-            raise LockSyncError("Could not read remote lock info. The remote lock may have been broken by another user.")
-
+    def _validate_remote_info(self, local_info: dict[str, Any], remote_stdout: str) -> None:
         try:
-            remote_info = json.loads(info_res.stdout)
+            remote_info = json.loads(remote_stdout)
         except json.JSONDecodeError:
             raise LockSyncError("Remote info.txt is corrupt or invalid JSON.")
 
         if local_info != remote_info:
             raise LockSyncError("Remote lock info does not match local info. Lock was likely broken and re-acquired by another user.")
 
+    def verify_lock(self, lock_type: LockType) -> None:
+        local_info = self._check_local_lock_state(lock_type)
+        info_res = self.remote.run_ssh_nocheck(f"cat {shlex.quote(self.remote.remote_info_path)}")
+
+        if info_res.returncode != 0:
+            raise LockSyncError("Could not read remote lock info. The remote lock may have been broken by another user.")
+
+        self._validate_remote_info(local_info, info_res.stdout)
+
     def release(self, lock_type: LockType) -> None:
         try:
-            self.verify_lock(lock_type)
-            self.remote.run_ssh_nocheck(f"rm -rf {shlex.quote(self.remote.remote_lock_path)}")
+            local_info = self._check_local_lock_state(lock_type)
+            q_lock = shlex.quote(self.remote.remote_lock_path)
+            q_info = shlex.quote(self.remote.remote_info_path)
+            q_expected = shlex.quote(json.dumps(local_info, indent=4))
+
+            # Single atomic SSH call: verify remote info.txt matches local state, then remove lock
+            cmd = (
+                f"content=$(cat {q_info} 2>/dev/null) || exit 1; "
+                f'if [ "$content" = {q_expected} ]; then '
+                f"rm -rf {q_lock}; "
+                f"else "
+                f'printf "%s\\n" "$content"; exit 2; '
+                f"fi"
+            )
+            res = self.remote.run_ssh_nocheck(cmd)
+            if res.returncode == 1:
+                raise LockSyncError("Could not read remote lock info. The remote lock may have been broken by another user.")
+            if res.returncode != 0:
+                self._validate_remote_info(local_info, res.stdout)
+                self.remote.run_ssh_nocheck(f"rm -rf {q_lock}")
         except LockSyncError as e:
             print(f"\n[Warning] {e} Leaving remote lock intact.", file=sys.stderr)
 
@@ -313,20 +348,12 @@ class LockSync:
 
     def create(self) -> None:
         self.local_mgr.initialize(self.force)
-
-        if self.remote.remote_dir_exists() and not self.force:
-            raise LockSyncError(f"Remote directory {self.remote_dir} already exists. Use --force to override.")
-
         self.remote.initialize_remote(self.force)
         self.local_mgr.set_permissions(writable=False)
         print("Successfully created remote sync folder and local configuration.")
 
     def add(self) -> None:
         self.local_mgr.initialize(self.force)
-
-        if not self.remote.remote_dir_exists():
-            raise LockSyncError(f"Remote directory {self.remote_dir} does not exist.")
-
         self.local_mgr.set_permissions(writable=False)
 
         print("Fetching initial data...")
