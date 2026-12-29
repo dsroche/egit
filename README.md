@@ -257,12 +257,13 @@ Inspects local mount, lock, and Git states without touching the network by defau
 
 ### `egit create -p <project>`
 Initializes a brand-new encrypted project from scratch and leaves it open.
-1. Prompts for `remote_host`, `remote_path`, and your project passphrase, caches the passphrase in the kernel keyring (`keyctl padd user "egit:<project>" @u`), and registers the project in `~/.config/egit/config.json`.
+1. Prompts for `remote_host`, `remote_path`, and your project passphrase (asking twice to confirm they match), caches the passphrase in the kernel keyring (`keyctl padd user "egit:<project>" @u`), and registers the project in `~/.config/egit/config.json`.
 2. Initializes `working/` ciphertext with `gocryptfs -init` using the cached passphrase and mounts it R/W at `/run/user/$UID/egit/<project>/working`.
 3. Writes `egit.json` inside `working/`, initializes `working/repo/` with `git init`, and creates the initial commit.
 4. Uses `LockSync.create()` and `LockSync.edit()` on `staging/` to initialize `<remote_path>/data`, acquire the remote `"read-write"` lock (`staging/EDITING`), and make `staging/data/` writable.
 5. Initializes `staging/data/` ciphertext with `gocryptfs -init` using the cached passphrase, mounts it R/W at `/run/user/$UID/egit/<project>/staging`, runs `git init --bare`, adds `origin` in `working/repo/`, and pushes `main` to `staging`.
 6. Finishes via the `write` workflow: unmounts `staging` R/W (flushing FUSE caches), runs `LockSync.save()` (uploading `staging/data/` ciphertext to `<remote_path>/data/`, releasing the remote lock, setting `staging/data/` `a-w`, and clearing `staging/EDITING`), and remounts `staging` Read-Only (`-ro`).
+7. If run interactively from a terminal, launches a new interactive `bash` shell in `working/repo/` and automatically attempts `egit close` when that shell exits.
 
 ### `egit bootstrap -p <project>`
 Sets up an existing remote project on a second machine.
@@ -271,6 +272,7 @@ Sets up an existing remote project on a second machine.
 3. Runs `LockSync.add()` on `staging/` to acquire a temporary `"read-only"` lock, `rsync` `<remote_path>/data/` down into `staging/data/`, release the remote lock, and set `staging/data/` `a-w`.
 4. Initializes a machine-local `working/` `gocryptfs` vault using the cached passphrase, mounts it R/W, and writes `egit.json`.
 5. Mounts `staging/data/` Read-Only (`-ro`) at `/run/user/$UID/egit/<project>/staging` using the cached passphrase and clones it into `working/repo/`.
+6. If run interactively from a terminal, launches a new interactive `bash` shell in `working/repo/` and automatically attempts `egit close` when that shell exits.
 
 ### `egit open` & `egit fetch`
 Starts a working session and pulls (`open`) or fetches (`fetch`) upstream updates.

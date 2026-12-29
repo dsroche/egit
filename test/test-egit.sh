@@ -50,14 +50,19 @@ copy_repo="$XDG_RUNTIME_DIR/egit/copy/working/repo"
 status_out=$(python3 -m egit.egit status)
 [[ "$status_out" == *"No projects configured yet."* ]]
 
-# 2. Create project 'plain' (and test --force overwrite)
-printf '%s\n' "$PASS" | python3 -m egit.egit create -p plain servername remfold
+# 2. Create project 'plain' (and test mismatched passphrases & --force overwrite)
+echo "vvvvvvvvvv should give an error (create with mismatched passphrases) vvvvvvvvvvvvvvvv"
+if printf '%s\n%s\n' "$PASS" "wrong-confirmation" | python3 -m egit.egit create -p plain servername remfold; then
+  echo "ERROR: create with mismatched passphrases should have failed!"
+  exit 1
+fi
+printf '%s\n%s\n' "$PASS" "$PASS" | python3 -m egit.egit create -p plain servername remfold
 echo "vvvvvvvvvv should give an error (create without --force) vvvvvvvvvvvvvvvv"
-if printf '%s\n' "$PASS" | python3 -m egit.egit create -p plain servername remfold; then
+if printf '%s\n%s\n' "$PASS" "$PASS" | python3 -m egit.egit create -p plain servername remfold; then
   echo "ERROR: create without --force should have failed!"
   exit 1
 fi
-printf '%s\n' "$PASS" | python3 -m egit.egit create --force -p plain servername remfold
+printf '%s\n%s\n' "$PASS" "$PASS" | python3 -m egit.egit create --force -p plain servername remfold
 
 # Verify status & remote status on newly created project
 status_out=$(python3 -m egit.egit status --remote)

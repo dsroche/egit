@@ -191,7 +191,9 @@ def handle_status(args: EgitArgs, config: GlobalConfig) -> None:
 
 def handle_create(args: EgitArgs, config: GlobalConfig) -> None:
     # 1. Prompt for inputs, cache passphrase in kernel keyring, and register project in config.json
-    project_name, remote_host, remote_path, passphrase = resolve_init_inputs(args, config)
+    project_name, remote_host, remote_path, passphrase = resolve_init_inputs(
+        args, config, confirm_passphrase=True
+    )
 
     evict_passphrase(project_name)
     key_id: str = cache_passphrase(project_name, passphrase)
@@ -244,6 +246,7 @@ def handle_create(args: EgitArgs, config: GlobalConfig) -> None:
         raise
 
     print(f"Project '{project_name}' created and open.")
+    launch_interactive_shell(project_name, paths)
 
 def handle_bootstrap(args: EgitArgs, config: GlobalConfig) -> None:
     # 1. Prompt for inputs and cache passphrase in kernel keyring
@@ -288,6 +291,7 @@ def handle_bootstrap(args: EgitArgs, config: GlobalConfig) -> None:
         raise
 
     print(f"Project '{project_name}' bootstrapped and open.")
+    launch_interactive_shell(project_name, paths)
 
 def handle_open(args: EgitArgs, project_name: str, paths: ProjectPaths, *, merge: bool = True) -> None:
     # 1. Ensure passphrase is in keyring and mount working/ R/W if not already mounted
@@ -322,11 +326,7 @@ def handle_open(args: EgitArgs, project_name: str, paths: ProjectPaths, *, merge
     git_fetch_and_ff_merge(paths["working_repo"], merge=merge)
     if merge:
         print(f"Project '{project_name}' is open.")
-        if sys.stdin.isatty() and sys.stdout.isatty():
-            print(f"Launching interactive bash shell in '{paths['working_repo']}' (exit shell to close)...")
-            launch_interactive_shell(paths["working_repo"])
-            close_args = EgitArgs(project=project_name, command="close")
-            handle_close(close_args, project_name, paths)
+        launch_interactive_shell(project_name, paths)
     else:
         print(f"Fetched latest changes for '{project_name}'.")
 
@@ -518,7 +518,9 @@ def prompt_passphrase(prompt: str) -> str:
         raise EgitError("Passphrase cannot be empty.")
     return passphrase
 
-def resolve_init_inputs(args: EgitArgs, config: GlobalConfig) -> tuple[str, str, str, str]:
+def resolve_init_inputs(
+    args: EgitArgs, config: GlobalConfig, *, confirm_passphrase: bool = False
+) -> tuple[str, str, str, str]:
     """Resolves or prompts for (project_name, remote_host, remote_path, passphrase)."""
     project_name: str = (args.project or "").strip()
     if not project_name:
@@ -555,6 +557,10 @@ def resolve_init_inputs(args: EgitArgs, config: GlobalConfig) -> tuple[str, str,
         remote_path = prompt_nonempty(f"Remote path (e.g. /var/git/{project_name}): ")
 
     passphrase: str = prompt_passphrase(f"Passphrase for '{project_name}': ")
+    if confirm_passphrase:
+        confirm: str = prompt_passphrase(f"Confirm passphrase for '{project_name}': ")
+        if passphrase != confirm:
+            raise EgitError("Passphrases do not match.")
     return project_name, remote_host, remote_path, passphrase
 
 def ensure_passphrase_in_keyring(project_name: str) -> tuple[str, bool]:
@@ -681,14 +687,20 @@ def cleanup_all_empty_mount_dirs() -> None:
             remove_empty_dir(project_dir)
     remove_empty_dir(RUN_DIR)
 
-def launch_interactive_shell(repo_path: Path) -> None:
-    """Launches an interactive bash shell in repo_path and waits for it to exit."""
+def launch_interactive_shell(project_name: str, paths: ProjectPaths) -> None:
+    """If running in a terminal, launches an interactive bash shell in working/repo and closes on exit."""
+    if not (sys.stdin.isatty() and sys.stdout.isatty()):
+        return
+    repo_path: Path = paths["working_repo"]
+    print(f"Launching interactive bash shell in '{repo_path}' (exit shell to close)...")
     proc = subprocess.Popen(["bash", "-i"], cwd=repo_path)
     old_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         proc.wait()
     finally:
         signal.signal(signal.SIGINT, old_sigint)
+    close_args = EgitArgs(project=project_name, command="close")
+    handle_close(close_args, project_name, paths)
 
 def unmount_fuse(mount_point: Path) -> None:
     """Unmounts a FUSE mountpoint via fusermount -u if currently mounted and removes empty mount dirs."""
