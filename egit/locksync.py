@@ -294,7 +294,8 @@ class LockSync:
 
     @classmethod
     def from_config_file(cls, config_loc: Path) -> Self:
-        dic = json.load(config_loc.open('r'))
+        with config_loc.open('r') as f:
+            dic = json.load(f)
         parent_loc = config_loc.absolute().parent
         return cls.from_config_json(dic, parent_loc)
 
@@ -329,10 +330,7 @@ class LockSync:
         self.local_mgr.set_permissions(writable=False)
 
         print("Fetching initial data...")
-        with self.lock_mgr.acquire(LockType.RO, self.force):
-            self.local_mgr.set_permissions(writable=True)
-            self.remote.run_rsync(Direction.DOWN)
-
+        self.sync()
         print("Successfully added and downloaded sync folder.")
 
     def sync(self) -> None:
@@ -393,10 +391,10 @@ def main() -> None:
                         remote_server = args.remote_server,
                         remote_dir = args.remote_dir)
     elif args.no_config:
-        print("ERROR: need all command-line args when running with --no-config", file=sys.stdout)
+        print("ERROR: need all command-line args when running with --no-config", file=sys.stderr)
         sys.exit(1)
     elif args.command in {'create', 'add'}:
-        print("ERROR: need all command-line args when creating or adding", file=sys.stdout)
+        print("ERROR: need all command-line args when creating or adding", file=sys.stderr)
         sys.exit(1)
     else:
         if args.local_folder is None:
@@ -405,7 +403,7 @@ def main() -> None:
         if cfile.exists():
             orch = LockSync.from_config_file(cfile)
         else:
-            print(f"ERROR: no config file found at {cfile}", file=sys.stdout)
+            print(f"ERROR: no config file found at {cfile}", file=sys.stderr)
             sys.exit(1)
 
     orch.force = args.force

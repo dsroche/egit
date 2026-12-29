@@ -83,9 +83,8 @@ def load_global_config() -> GlobalConfig:
     try:
         with open(GLOBAL_CONFIG_FILE, "r") as f:
             return cast(GlobalConfig, json.load(f))
-    except json.JSONDecodeError:
-        print(f"Error: {GLOBAL_CONFIG_FILE} is corrupted or not valid JSON.", file=sys.stderr)
-        sys.exit(1)
+    except json.JSONDecodeError as e:
+        raise EgitError(f"{GLOBAL_CONFIG_FILE} is corrupted or not valid JSON.") from e
 
 def save_global_config(config_data: GlobalConfig) -> None:
     CONFIG_DIR.mkdir(parents=True, exist_ok=True)
@@ -95,8 +94,7 @@ def save_global_config(config_data: GlobalConfig) -> None:
 def get_project_paths(project_name: str, config_data: GlobalConfig) -> ProjectPaths:
     projects: dict[str, ProjectConfig] = config_data.get("projects", {})
     if project_name not in projects:
-        print(f"Error: Project '{project_name}' not found in config.", file=sys.stderr)
-        sys.exit(1)
+        raise EgitError(f"Project '{project_name}' not found in config.")
 
     base_cipher: Path = Path(projects[project_name]["ciphertext_dir"])
     base_plain: Path = RUN_DIR / project_name
@@ -582,6 +580,35 @@ def evict_passphrase(project_name: str) -> None:
             break
     subprocess.run(["keyctl", "purge", "user", key_name], capture_output=True, text=True)
 
+def _run_gocryptfs(args: list[str], key_id: str, err_prefix: str) -> None:
+    """Runs gocryptfs with args, piping the cached passphrase from keyctl."""
+    key_proc = subprocess.Popen(
+        ["keyctl", "print", key_id],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        res = subprocess.run(
+            ["gocryptfs", *args],
+            stdin=key_proc.stdout,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        if key_proc.stdout is not None:
+            key_proc.stdout.close()
+        key_stderr_bytes: bytes = key_proc.stderr.read() if key_proc.stderr is not None else b""
+        if key_proc.stderr is not None:
+            key_proc.stderr.close()
+        key_rc: int = key_proc.wait()
+
+    if key_rc != 0:
+        err: str = key_stderr_bytes.decode(errors="replace").strip()
+        raise EgitError(f"Failed to read passphrase from kernel keyring (key {key_id}): {err}")
+    if res.returncode != 0:
+        err_msg: str = res.stderr.strip() or res.stdout.strip()
+        raise EgitError(f"{err_prefix}: {err_msg}")
+
 def init_gocryptfs(cipher_dir: Path, key_id: str, *, force: bool = False) -> None:
     """Initializes a gocryptfs vault at cipher_dir using the cached passphrase in keyctl."""
     if cipher_dir.exists() and any(cipher_dir.iterdir()):
@@ -598,34 +625,11 @@ def init_gocryptfs(cipher_dir: Path, key_id: str, *, force: bool = False) -> Non
                 child.unlink()
 
     cipher_dir.mkdir(parents=True, exist_ok=True)
-
-    cmd: list[str] = ["gocryptfs", "-init", "-q", str(cipher_dir)]
-    key_proc = subprocess.Popen(
-        ["keyctl", "print", key_id],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
+    _run_gocryptfs(
+        ["-init", "-q", str(cipher_dir)],
+        key_id,
+        f"Failed to initialize gocryptfs vault at '{cipher_dir}'",
     )
-    try:
-        init_res = subprocess.run(
-            cmd,
-            stdin=key_proc.stdout,
-            capture_output=True,
-            text=True,
-        )
-    finally:
-        if key_proc.stdout is not None:
-            key_proc.stdout.close()
-        key_stderr_bytes: bytes = key_proc.stderr.read() if key_proc.stderr is not None else b""
-        if key_proc.stderr is not None:
-            key_proc.stderr.close()
-        key_rc: int = key_proc.wait()
-
-    if key_rc != 0:
-        err: str = key_stderr_bytes.decode(errors="replace").strip()
-        raise EgitError(f"Failed to read passphrase from kernel keyring (key {key_id}): {err}")
-    if init_res.returncode != 0:
-        err_msg: str = init_res.stderr.strip() or init_res.stdout.strip()
-        raise EgitError(f"Failed to initialize gocryptfs vault at '{cipher_dir}': {err_msg}")
 
 def mount_gocryptfs(cipher_dir: Path, mount_point: Path, key_id: str, *, readonly: bool = False) -> None:
     """Mounts a gocryptfs vault by piping the cached passphrase from keyctl."""
@@ -634,39 +638,17 @@ def mount_gocryptfs(cipher_dir: Path, mount_point: Path, key_id: str, *, readonl
 
     mount_point.mkdir(parents=True, exist_ok=True)
 
-    cmd: list[str] = ["gocryptfs"]
-    if readonly:
-        cmd.append("-ro")
-    cmd.extend([str(cipher_dir), str(mount_point)])
-
-    key_proc = subprocess.Popen(
-        ["keyctl", "print", key_id],
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-    )
+    args: list[str] = ["-ro"] if readonly else []
+    args.extend([str(cipher_dir), str(mount_point)])
     try:
-        mount_res = subprocess.run(
-            cmd,
-            stdin=key_proc.stdout,
-            capture_output=True,
-            text=True,
+        _run_gocryptfs(
+            args,
+            key_id,
+            f"Failed to mount '{cipher_dir}' at '{mount_point}'",
         )
-    finally:
-        if key_proc.stdout is not None:
-            key_proc.stdout.close()
-        key_stderr_bytes: bytes = key_proc.stderr.read() if key_proc.stderr is not None else b""
-        if key_proc.stderr is not None:
-            key_proc.stderr.close()
-        key_rc: int = key_proc.wait()
-
-    if key_rc != 0:
+    except Exception:
         cleanup_mount_point(mount_point)
-        err: str = key_stderr_bytes.decode(errors="replace").strip()
-        raise EgitError(f"Failed to read passphrase from kernel keyring (key {key_id}): {err}")
-    if mount_res.returncode != 0:
-        cleanup_mount_point(mount_point)
-        err_msg: str = mount_res.stderr.strip() or mount_res.stdout.strip()
-        raise EgitError(f"Failed to mount '{cipher_dir}' at '{mount_point}': {err_msg}")
+        raise
 
 def remove_empty_dir(path: Path) -> bool:
     """Removes path if it is an existing, unmounted, empty directory. Returns True if removed."""
@@ -805,13 +787,7 @@ def git_init_working_repo(repo_path: Path, *, force: bool = False) -> None:
 
     try:
         subprocess.run(
-            ["git", "-C", str(repo_path), "init"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        subprocess.run(
-            ["git", "-C", str(repo_path), "symbolic-ref", "HEAD", "refs/heads/main"],
+            ["git", "-C", str(repo_path), "init", "-b", "main"],
             capture_output=True,
             text=True,
             check=True,
@@ -854,13 +830,7 @@ def git_init_bare_repo(bare_path: Path) -> None:
     bare_path.mkdir(parents=True, exist_ok=True)
     try:
         subprocess.run(
-            ["git", "-C", str(bare_path), "init", "--bare"],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        subprocess.run(
-            ["git", "-C", str(bare_path), "symbolic-ref", "HEAD", "refs/heads/main"],
+            ["git", "-C", str(bare_path), "init", "--bare", "-b", "main"],
             capture_output=True,
             text=True,
             check=True,
@@ -969,36 +939,8 @@ def has_unpushed_commits(repo_path: Path) -> bool:
     if not (repo_path / ".git").exists():
         raise EgitError(f"Git repository not found at '{repo_path}'.")
 
-    head_res = subprocess.run(
-        ["git", "-C", str(repo_path), "rev-parse", "--verify", "HEAD"],
-        capture_output=True,
-        text=True,
-    )
-    if head_res.returncode != 0:
-        return False
-
-    status_res = subprocess.run(
-        ["git", "-C", str(repo_path), "status", "--porcelain=v1", "--branch"],
-        capture_output=True,
-        text=True,
-    )
-    if status_res.returncode == 0:
-        lines: list[str] = status_res.stdout.splitlines()
-        branch_line: str = lines[0] if lines else ""
-        if "ahead " in branch_line:
-            return True
-        if "..." in branch_line:
-            return False
-
-    unpushed_res = subprocess.run(
-        ["git", "-C", str(repo_path), "rev-list", "--count", "HEAD", "--not", "--remotes=origin"],
-        capture_output=True,
-        text=True,
-    )
-    if unpushed_res.returncode == 0 and unpushed_res.stdout.strip() not in {"", "0"}:
-        return True
-
-    return False
+    state: str = get_git_state(repo_path)
+    return "Unpushed" in state or "Diverged" in state
 
 def git_push_to_staging(repo_path: Path) -> None:
     """Pushes committed changes from working/repo to origin (staging)."""
@@ -1069,7 +1011,7 @@ def check_remote_status(paths: ProjectPaths) -> None:
 
     try:
         local_config: LocalConfig = load_local_config(paths["local_config"])
-    except (SystemExit, EgitError):
+    except EgitError:
         print("  └─ Remote: Error reading local config.\n")
         return
 
@@ -1180,9 +1122,9 @@ def main() -> None:
     if args.dangerous_force:
         args.force = True
 
-    config: GlobalConfig = load_global_config()
-
     try:
+        config: GlobalConfig = load_global_config()
+
         # Route to the appropriate handler
         if args.command == "status":
             handle_status(args, config)
