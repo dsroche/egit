@@ -430,8 +430,17 @@ def handle_push(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
 def get_keyring_key_name(project_name: str) -> str:
     return f"egit:{project_name}"
 
+def ensure_user_keyring_linked() -> None:
+    """Ensures the user keyring (@u) is linked into the session keyring (@s) so keys in @u are possessed."""
+    subprocess.run(
+        ["keyctl", "link", "@u", "@s"],
+        capture_output=True,
+        text=True,
+    )
+
 def find_keyring_key(project_name: str) -> str | None:
     """Searches the user keyring (@u) for the project's key ID."""
+    ensure_user_keyring_linked()
     key_name: str = get_keyring_key_name(project_name)
     res = subprocess.run(
         ["keyctl", "search", "@u", "user", key_name],
@@ -454,6 +463,7 @@ def cache_passphrase(project_name: str, passphrase: str) -> str:
     """Stores the project passphrase in the Linux user keyring (@u) and returns its key ID."""
     if not passphrase:
         raise EgitError("Passphrase cannot be empty.")
+    ensure_user_keyring_linked()
     key_name: str = get_keyring_key_name(project_name)
     try:
         res = subprocess.run(
