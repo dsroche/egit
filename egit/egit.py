@@ -5,6 +5,8 @@ import json
 import argparse
 import getpass
 import shlex
+import shutil
+import socket
 from pathlib import Path
 from typing import Any, TypedDict, cast
 import subprocess
@@ -40,6 +42,8 @@ class EgitArgs(argparse.Namespace):
     dangerous_force: bool = False
     command: str = ""
     remote: bool = False
+    remote_host: str | None = None
+    remote_path: str | None = None
 
 class EgitError(Exception):
     """Custom exception for predictable egit errors."""
@@ -114,6 +118,35 @@ def load_local_config(config_path: Path) -> LocalConfig:
     except json.JSONDecodeError as e:
         raise EgitError(f"{config_path} is corrupted or not valid JSON.") from e
 
+def save_local_config(config_path: Path, config_data: LocalConfig) -> None:
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    with open(config_path, "w") as f:
+        json.dump(config_data, f, indent=2)
+
+def register_project_in_config(
+    project_name: str, config: GlobalConfig, *, force: bool = False
+) -> ProjectPaths:
+    """Registers a project in the global config and returns its resolved ProjectPaths."""
+    if "projects" not in config:
+        config["projects"] = {}
+
+    if project_name in config["projects"] and not force:
+        raise EgitError(
+            f"Project '{project_name}' already exists in {GLOBAL_CONFIG_FILE}. "
+            "Use -f / --force to overwrite."
+        )
+
+    if project_name not in config["projects"]:
+        config["projects"][project_name] = {
+            "ciphertext_dir": str(VAULTS_DIR / project_name),
+        }
+
+    if not config.get("default"):
+        config["default"] = project_name
+
+    save_global_config(config)
+    return get_project_paths(project_name, config)
+
 def resolve_single_project(args: EgitArgs, config: GlobalConfig) -> tuple[str, ProjectPaths]:
     """Helper to resolve the target project for commands that require exactly one."""
     project_name: str | None = args.project or config.get("default")
@@ -157,8 +190,100 @@ def handle_status(args: EgitArgs, config: GlobalConfig) -> None:
             check_remote_status(paths)
 
 def handle_create(args: EgitArgs, config: GlobalConfig) -> None:
-    print("Executing: create")
-    # TODO: Implement initialization logic
+    # 1. Prompt for inputs, cache passphrase in kernel keyring, and register project in config.json
+    project_name, remote_host, remote_path, passphrase = resolve_init_inputs(args, config)
+
+    evict_passphrase(project_name)
+    key_id: str = cache_passphrase(project_name, passphrase)
+    paths: ProjectPaths = register_project_in_config(project_name, config, force=args.force)
+    local_config: LocalConfig = {"remote_host": remote_host, "remote_path": remote_path}
+    locksync: LockSync = get_locksync(paths, local_config, force=args.force)
+
+    try:
+        verify_no_active_transaction(paths, dangerous_force=args.dangerous_force)
+        unmount_fuse(paths["staging_plain"])
+        unmount_fuse(paths["working_plain"])
+
+        # 2. Initialize working/ ciphertext with gocryptfs -init and mount it R/W
+        init_gocryptfs(paths["working_cipher"], key_id, force=args.force)
+        mount_gocryptfs(paths["working_cipher"], paths["working_plain"], key_id, readonly=False)
+
+        # 3. Write egit.json inside working/, initialize working/repo/ with git init, and create initial commit
+        save_local_config(paths["local_config"], local_config)
+        git_init_working_repo(paths["working_repo"], force=args.force)
+
+        # 4. Initialize remote & local staging via LockSync.create() and acquire RW lock via LockSync.edit()
+        locksync.create()
+        locksync.edit()
+
+        # 5. Initialize staging/data/ with gocryptfs -init, mount R/W, git init --bare, and push main
+        init_gocryptfs(paths["staging_cipher"], key_id, force=args.force)
+        mount_gocryptfs(paths["staging_cipher"], paths["staging_plain"], key_id, readonly=False)
+        git_init_bare_repo(paths["staging_plain"])
+        git_configure_origin_and_push_main(paths["working_repo"], paths["staging_plain"])
+
+        # 6. Finish via the write workflow: unmount staging R/W, LockSync.save(), and remount staging RO
+        handle_write(args, project_name, paths)
+    except Exception:
+        try:
+            unmount_fuse(paths["staging_plain"])
+        except Exception:
+            pass
+        if get_lock_state(paths) == LocalState.EDITING:
+            try:
+                locksync.lock_mgr.release(LockType.RW)
+            except Exception:
+                pass
+        try:
+            unmount_fuse(paths["working_plain"])
+        except Exception:
+            pass
+        evict_passphrase(project_name)
+        raise
+
+    print(f"Project '{project_name}' created and open.")
+
+def handle_bootstrap(args: EgitArgs, config: GlobalConfig) -> None:
+    # 1. Prompt for inputs and cache passphrase in kernel keyring
+    project_name, remote_host, remote_path, passphrase = resolve_init_inputs(args, config)
+
+    evict_passphrase(project_name)
+    key_id: str = cache_passphrase(project_name, passphrase)
+
+    # 2. Register the project in ~/.config/egit/config.json
+    paths: ProjectPaths = register_project_in_config(project_name, config, force=args.force)
+    local_config: LocalConfig = {"remote_host": remote_host, "remote_path": remote_path}
+    locksync: LockSync = get_locksync(paths, local_config, force=args.force)
+
+    try:
+        verify_no_active_transaction(paths, dangerous_force=args.dangerous_force)
+        unmount_fuse(paths["staging_plain"])
+        unmount_fuse(paths["working_plain"])
+
+        # 3. Run LockSync.add() on staging/ to pull remote ciphertext under RO lock and set a-w
+        locksync.add()
+
+        # 4. Initialize machine-local working/ gocryptfs vault, mount R/W, and write egit.json
+        init_gocryptfs(paths["working_cipher"], key_id, force=args.force)
+        mount_gocryptfs(paths["working_cipher"], paths["working_plain"], key_id, readonly=False)
+        save_local_config(paths["local_config"], local_config)
+
+        # 5. Mount staging/data/ Read-Only (-ro) and clone it into working/repo/
+        mount_gocryptfs(paths["staging_cipher"], paths["staging_plain"], key_id, readonly=True)
+        git_clone_staging_to_working(paths["staging_plain"], paths["working_repo"], force=args.force)
+    except Exception:
+        try:
+            unmount_fuse(paths["staging_plain"])
+        except Exception:
+            pass
+        try:
+            unmount_fuse(paths["working_plain"])
+        except Exception:
+            pass
+        evict_passphrase(project_name)
+        raise
+
+    print(f"Project '{project_name}' bootstrapped and open.")
 
 def handle_open(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
     # 1. Ensure passphrase is in keyring and mount working/ R/W if not already mounted
@@ -330,13 +455,75 @@ def cache_passphrase(project_name: str, passphrase: str) -> str:
         raise EgitError(f"Failed to cache passphrase in kernel keyring: {e.stderr.strip()}") from e
     return res.stdout.strip()
 
+def prompt_nonempty(prompt: str) -> str:
+    """Prompts the user for a non-empty string."""
+    try:
+        value: str = input(prompt).strip()
+    except EOFError as e:
+        raise EgitError(f"Missing required input for: {prompt.strip()}") from e
+    if not value:
+        raise EgitError(f"Input cannot be empty ({prompt.strip()}).")
+    return value
+
+def prompt_passphrase(prompt: str) -> str:
+    """Prompts for a passphrase via TTY or stdin if piped."""
+    if sys.stdin.isatty():
+        passphrase: str = getpass.getpass(prompt)
+    else:
+        line: str = sys.stdin.readline()
+        if not line:
+            raise EgitError("Passphrase input was empty or EOF reached.")
+        passphrase = line.rstrip("\r\n")
+    if not passphrase:
+        raise EgitError("Passphrase cannot be empty.")
+    return passphrase
+
+def resolve_init_inputs(args: EgitArgs, config: GlobalConfig) -> tuple[str, str, str, str]:
+    """Resolves or prompts for (project_name, remote_host, remote_path, passphrase)."""
+    project_name: str = (args.project or "").strip()
+    if not project_name:
+        project_name = prompt_nonempty("Project name: ")
+    if "/" in project_name or "\0" in project_name or project_name in {".", ".."}:
+        raise EgitError(f"Invalid project name: '{project_name}'.")
+
+    if project_name in config.get("projects", {}) and not args.force:
+        raise EgitError(
+            f"Project '{project_name}' already exists in {GLOBAL_CONFIG_FILE}. "
+            "Use -f / --force to overwrite."
+        )
+
+    base_cipher: Path = VAULTS_DIR / project_name
+    if (
+        project_name in config.get("projects", {})
+        and "ciphertext_dir" in config["projects"][project_name]
+    ):
+        base_cipher = Path(config["projects"][project_name]["ciphertext_dir"])
+
+    if not args.force:
+        if (base_cipher / "working" / "gocryptfs.conf").exists() or (base_cipher / "staging" / "data").exists():
+            raise EgitError(
+                f"Vault directory '{base_cipher}' already exists. "
+                "Use -f / --force to overwrite."
+            )
+
+    remote_host: str = (args.remote_host or "").strip()
+    if not remote_host:
+        remote_host = prompt_nonempty("Remote host (e.g. user@server.example.com): ")
+
+    remote_path: str = (args.remote_path or "").strip()
+    if not remote_path:
+        remote_path = prompt_nonempty(f"Remote path (e.g. /var/git/{project_name}): ")
+
+    passphrase: str = prompt_passphrase(f"Passphrase for '{project_name}': ")
+    return project_name, remote_host, remote_path, passphrase
+
 def ensure_passphrase_in_keyring(project_name: str) -> tuple[str, bool]:
     """Returns (key_id, newly_cached), prompting the user if not already in the keyring."""
     existing_id: str | None = find_keyring_key(project_name)
     if existing_id is not None:
         return existing_id, False
 
-    passphrase: str = getpass.getpass(f"Passphrase for '{project_name}': ")
+    passphrase: str = prompt_passphrase(f"Passphrase for '{project_name}': ")
     key_id: str = cache_passphrase(project_name, passphrase)
     return key_id, True
 
@@ -352,6 +539,51 @@ def evict_passphrase(project_name: str) -> None:
         if unlink_res.returncode != 0:
             break
     subprocess.run(["keyctl", "purge", "user", key_name], capture_output=True, text=True)
+
+def init_gocryptfs(cipher_dir: Path, key_id: str, *, force: bool = False) -> None:
+    """Initializes a gocryptfs vault at cipher_dir using the cached passphrase in keyctl."""
+    if cipher_dir.exists() and any(cipher_dir.iterdir()):
+        if not force:
+            raise EgitError(
+                f"Ciphertext directory '{cipher_dir}' is not empty. "
+                "Use -f / --force to overwrite."
+            )
+        subprocess.run(["chmod", "-R", "u+w", str(cipher_dir)], capture_output=True, text=True)
+        for child in cipher_dir.iterdir():
+            if child.is_dir() and not child.is_symlink():
+                shutil.rmtree(child)
+            else:
+                child.unlink()
+
+    cipher_dir.mkdir(parents=True, exist_ok=True)
+
+    cmd: list[str] = ["gocryptfs", "-init", "-q", str(cipher_dir)]
+    key_proc = subprocess.Popen(
+        ["keyctl", "print", key_id],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+    )
+    try:
+        init_res = subprocess.run(
+            cmd,
+            stdin=key_proc.stdout,
+            capture_output=True,
+            text=True,
+        )
+    finally:
+        if key_proc.stdout is not None:
+            key_proc.stdout.close()
+        key_stderr_bytes: bytes = key_proc.stderr.read() if key_proc.stderr is not None else b""
+        if key_proc.stderr is not None:
+            key_proc.stderr.close()
+        key_rc: int = key_proc.wait()
+
+    if key_rc != 0:
+        err: str = key_stderr_bytes.decode(errors="replace").strip()
+        raise EgitError(f"Failed to read passphrase from kernel keyring (key {key_id}): {err}")
+    if init_res.returncode != 0:
+        err_msg: str = init_res.stderr.strip() or init_res.stdout.strip()
+        raise EgitError(f"Failed to initialize gocryptfs vault at '{cipher_dir}': {err_msg}")
 
 def mount_gocryptfs(cipher_dir: Path, mount_point: Path, key_id: str, *, readonly: bool = False) -> None:
     """Mounts a gocryptfs vault by piping the cached passphrase from keyctl."""
@@ -472,6 +704,127 @@ def verify_no_active_transaction(paths: ProjectPaths, *, dangerous_force: bool =
             "Staging is currently mounted R/W (active transaction). "
             "Use -ff / --dangerous-force to override."
         )
+
+def git_init_working_repo(repo_path: Path, *, force: bool = False) -> None:
+    """Initializes working/repo/ with git init on branch 'main' and creates the initial commit."""
+    if repo_path.exists() and any(repo_path.iterdir()):
+        if not force:
+            raise EgitError(
+                f"Working repository directory '{repo_path}' already exists and is not empty. "
+                "Use -f / --force to overwrite."
+            )
+        shutil.rmtree(repo_path)
+
+    repo_path.mkdir(parents=True, exist_ok=True)
+
+    try:
+        subprocess.run(
+            ["git", "-C", str(repo_path), "init"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(repo_path), "symbolic-ref", "HEAD", "refs/heads/main"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as e:
+        raise EgitError(f"git init failed in '{repo_path}': {e.stderr.strip()}") from e
+
+    commit_cmd: list[str] = ["git", "-C", str(repo_path)]
+    name_res = subprocess.run(
+        ["git", "-C", str(repo_path), "config", "user.name"],
+        capture_output=True,
+        text=True,
+    )
+    email_res = subprocess.run(
+        ["git", "-C", str(repo_path), "config", "user.email"],
+        capture_output=True,
+        text=True,
+    )
+    if name_res.returncode != 0 or not name_res.stdout.strip():
+        user: str = getpass.getuser() or "egit"
+        commit_cmd.extend(["-c", f"user.name={user}"])
+    if email_res.returncode != 0 or not email_res.stdout.strip():
+        user = getpass.getuser() or "egit"
+        host: str = socket.gethostname() or "localhost"
+        commit_cmd.extend(["-c", f"user.email={user}@{host}"])
+
+    commit_cmd.extend(["commit", "--allow-empty", "-m", "Initial commit"])
+    try:
+        subprocess.run(
+            commit_cmd,
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as e:
+        raise EgitError(f"Failed to create initial commit in '{repo_path}': {e.stderr.strip()}") from e
+
+def git_init_bare_repo(bare_path: Path) -> None:
+    """Initializes a bare Git repository on branch 'main' at bare_path."""
+    bare_path.mkdir(parents=True, exist_ok=True)
+    try:
+        subprocess.run(
+            ["git", "-C", str(bare_path), "init", "--bare"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        subprocess.run(
+            ["git", "-C", str(bare_path), "symbolic-ref", "HEAD", "refs/heads/main"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as e:
+        raise EgitError(f"git init --bare failed in '{bare_path}': {e.stderr.strip()}") from e
+
+def git_configure_origin_and_push_main(repo_path: Path, staging_plain: Path) -> None:
+    """Adds origin pointing to staging_plain and pushes 'main'."""
+    remote_res = subprocess.run(
+        ["git", "-C", str(repo_path), "remote", "get-url", "origin"],
+        capture_output=True,
+        text=True,
+    )
+    remote_cmd: list[str]
+    if remote_res.returncode == 0:
+        remote_cmd = ["git", "-C", str(repo_path), "remote", "set-url", "origin", str(staging_plain)]
+    else:
+        remote_cmd = ["git", "-C", str(repo_path), "remote", "add", "origin", str(staging_plain)]
+
+    try:
+        subprocess.run(remote_cmd, capture_output=True, text=True, check=True)
+        subprocess.run(
+            ["git", "-C", str(repo_path), "push", "-u", "origin", "main"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as e:
+        raise EgitError(f"Failed to push initial commit to staging: {e.stderr.strip()}") from e
+
+def git_clone_staging_to_working(staging_plain: Path, working_repo: Path, *, force: bool = False) -> None:
+    """Clones the mounted bare staging repository into working/repo/."""
+    if working_repo.exists() and any(working_repo.iterdir()):
+        if not force:
+            raise EgitError(
+                f"Working repository directory '{working_repo}' already exists and is not empty. "
+                "Use -f / --force to overwrite."
+            )
+        shutil.rmtree(working_repo)
+
+    try:
+        subprocess.run(
+            ["git", "clone", str(staging_plain), str(working_repo)],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError as e:
+        raise EgitError(f"git clone from staging failed: {e.stderr.strip()}") from e
 
 def get_git_state(repo_path: Path) -> str:
     """Inspects working/repo for uncommitted changes and ahead/behind status."""
@@ -715,8 +1068,13 @@ def main() -> None:
 
     subparsers = parser.add_subparsers(dest="command", required=True, title="Commands")
 
-    subparsers.add_parser("create", parents=[common_parser], help="Create a new encrypted project")
-    subparsers.add_parser("bootstrap", parents=[common_parser], help="Setup existing project on a new machine")
+    cmd_create = subparsers.add_parser("create", parents=[common_parser], help="Create a new encrypted project")
+    cmd_create.add_argument("remote_host", nargs="?", default=None, help="SSH remote host (e.g. user@server.example.com)")
+    cmd_create.add_argument("remote_path", nargs="?", default=None, help="Remote directory path (e.g. /var/git/project)")
+
+    cmd_bootstrap = subparsers.add_parser("bootstrap", parents=[common_parser], help="Setup existing project on a new machine")
+    cmd_bootstrap.add_argument("remote_host", nargs="?", default=None, help="SSH remote host (e.g. user@server.example.com)")
+    cmd_bootstrap.add_argument("remote_path", nargs="?", default=None, help="Remote directory path (e.g. /var/git/project)")
 
     subparsers.add_parser("open", parents=[common_parser], help="Mount vaults and pull changes")
     subparsers.add_parser("close", parents=[common_parser], help="Safely unmount vaults")
@@ -741,8 +1099,7 @@ def main() -> None:
         elif args.command == "create":
             handle_create(args, config)
         elif args.command == "bootstrap":
-            # handle_bootstrap(args, config)
-            print("Executing: bootstrap")
+            handle_bootstrap(args, config)
         else:
             project_name, paths = resolve_single_project(args, config)
             if args.command == "open":
