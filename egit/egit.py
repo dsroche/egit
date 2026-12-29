@@ -516,9 +516,7 @@ def resolve_init_inputs(
 ) -> tuple[str, str, str, str]:
     """Resolves or prompts for (project_name, remote_host, remote_path, passphrase)."""
     project_name: str = (args.project or "").strip()
-    if not project_name:
-        project_name = prompt_nonempty("Project name: ")
-    if "/" in project_name or "\0" in project_name or project_name in {".", ".."}:
+    if not project_name or "/" in project_name or "\0" in project_name or project_name in {".", ".."}:
         raise EgitError(f"Invalid project name: '{project_name}'.")
 
     if project_name in config.get("projects", {}) and not args.force:
@@ -1075,16 +1073,18 @@ def check_remote_status(paths: ProjectPaths) -> None:
 def main() -> None:
     common_parser = argparse.ArgumentParser(add_help=False)
     common_parser.add_argument(
-        "-p", "--project", type=str, default=argparse.SUPPRESS,
-        help="Specify project name (overrides default)",
-    )
-    common_parser.add_argument(
         "-f", "--force", action="store_true", default=argparse.SUPPRESS,
         help="Force operation, overriding standard local safety checks",
     )
     common_parser.add_argument(
         "-ff", "--dangerous-force", dest="dangerous_force", action="store_true", default=argparse.SUPPRESS,
         help="Force operation, overriding active lock or transaction checks",
+    )
+
+    project_parser = argparse.ArgumentParser(add_help=False, parents=[common_parser])
+    project_parser.add_argument(
+        "-p", "--project", type=str, default=argparse.SUPPRESS,
+        help="Specify project name (overrides default)",
     )
 
     parser = argparse.ArgumentParser(
@@ -1095,22 +1095,26 @@ def main() -> None:
     subparsers = parser.add_subparsers(dest="command", required=True, title="Commands")
 
     cmd_create = subparsers.add_parser("create", parents=[common_parser], help="Create a new encrypted project")
+    cmd_create.add_argument("project", type=str, help="Project name")
     cmd_create.add_argument("remote_host", nargs="?", default=None, help="SSH remote host (e.g. user@server.example.com)")
     cmd_create.add_argument("remote_path", nargs="?", default=None, help="Remote directory path (e.g. /var/git/project)")
 
     cmd_bootstrap = subparsers.add_parser("bootstrap", parents=[common_parser], help="Setup existing project on a new machine")
+    cmd_bootstrap.add_argument("project", type=str, help="Project name")
     cmd_bootstrap.add_argument("remote_host", nargs="?", default=None, help="SSH remote host (e.g. user@server.example.com)")
     cmd_bootstrap.add_argument("remote_path", nargs="?", default=None, help="Remote directory path (e.g. /var/git/project)")
 
-    subparsers.add_parser("open", parents=[common_parser], help="Mount vaults and pull changes")
-    subparsers.add_parser("fetch", parents=[common_parser], help="Mount vaults and fetch changes without merging")
-    subparsers.add_parser("close", parents=[common_parser], help="Safely unmount vaults")
+    cmd_open = subparsers.add_parser("open", parents=[common_parser], help="Mount vaults and pull changes")
+    cmd_open.add_argument("project", nargs="?", default=argparse.SUPPRESS, help="Project name (defaults to default project)")
 
-    subparsers.add_parser("push", parents=[common_parser], help="Safe macro: push local changes to remote")
-    subparsers.add_parser("dirty", parents=[common_parser], help="Lock remote, sync down, mount Staging R/W")
-    subparsers.add_parser("write", parents=[common_parser], help="Unmount Staging R/W, sync up, unlock")
+    subparsers.add_parser("fetch", parents=[project_parser], help="Mount vaults and fetch changes without merging")
+    subparsers.add_parser("close", parents=[project_parser], help="Safely unmount vaults")
 
-    cmd_status = subparsers.add_parser("status", parents=[common_parser], help="Check local mount and transaction states")
+    subparsers.add_parser("push", parents=[project_parser], help="Safe macro: push local changes to remote")
+    subparsers.add_parser("dirty", parents=[project_parser], help="Lock remote, sync down, mount Staging R/W")
+    subparsers.add_parser("write", parents=[project_parser], help="Unmount Staging R/W, sync up, unlock")
+
+    cmd_status = subparsers.add_parser("status", parents=[project_parser], help="Check local mount and transaction states")
     cmd_status.add_argument("--remote", action="store_true", default=False, help="Check remote lock and drift")
 
     args: EgitArgs = parser.parse_args(namespace=EgitArgs())

@@ -52,17 +52,17 @@ status_out=$(python3 -m egit.egit status)
 
 # 2. Create project 'plain' (and test mismatched passphrases & --force overwrite)
 echo "vvvvvvvvvv should give an error (create with mismatched passphrases) vvvvvvvvvvvvvvvv"
-if printf '%s\n%s\n' "$PASS" "wrong-confirmation" | python3 -m egit.egit create -p plain servername remfold; then
+if printf '%s\n%s\n' "$PASS" "wrong-confirmation" | python3 -m egit.egit create plain servername remfold; then
   echo "ERROR: create with mismatched passphrases should have failed!"
   exit 1
 fi
-printf '%s\n%s\n' "$PASS" "$PASS" | python3 -m egit.egit create -p plain servername remfold
+printf '%s\n%s\n' "$PASS" "$PASS" | python3 -m egit.egit create plain servername remfold
 echo "vvvvvvvvvv should give an error (create without --force) vvvvvvvvvvvvvvvv"
-if printf '%s\n%s\n' "$PASS" "$PASS" | python3 -m egit.egit create -p plain servername remfold; then
+if printf '%s\n%s\n' "$PASS" "$PASS" | python3 -m egit.egit create plain servername remfold; then
   echo "ERROR: create without --force should have failed!"
   exit 1
 fi
-printf '%s\n%s\n' "$PASS" "$PASS" | python3 -m egit.egit create --force -p plain servername remfold
+printf '%s\n%s\n' "$PASS" "$PASS" | python3 -m egit.egit create --force plain servername remfold
 
 # Verify status & remote status on newly created project
 status_out=$(python3 -m egit.egit status --remote)
@@ -124,7 +124,7 @@ printf '%s\n' "$PASS" | python3 -m egit.egit open
 [[ -f "$plain_repo/f0" ]]
 
 # 5. Bootstrap second instance 'copy' from remote
-printf '%s\n' "$PASS" | python3 -m egit.egit bootstrap -p copy servername remfold
+printf '%s\n' "$PASS" | python3 -m egit.egit bootstrap copy servername remfold
 diff -s "$plain_repo/f0" "$copy_repo/f0"
 
 # 6. Dirty / Write workflow and remote lock contention
@@ -136,7 +136,7 @@ remote_status_out=$(python3 -m egit.egit status --remote -p plain)
 [[ "$remote_status_out" == *"LOCKED (read-write"* ]]
 
 echo "vvvvvvvvvv should give an error (open while remote lock is held) vvvvvvvvvvvvvvvv"
-if python3 -m egit.egit open -p plain </dev/null; then
+if python3 -m egit.egit open plain </dev/null; then
   echo "ERROR: open should have failed while remote lock is held!"
   exit 1
 fi
@@ -170,7 +170,7 @@ if [[ -e "$plain_repo/fold/er/f1" ]]; then
   exit 1
 fi
 
-python3 -m egit.egit open -p plain </dev/null
+python3 -m egit.egit open plain </dev/null
 if [[ ! -d "$plain_repo/fold/er" ]] || [[ ! -f "$plain_repo/fold/er/f1" ]]; then
   echo "ERROR: directory sync test failed!"
   exit 1
@@ -203,7 +203,7 @@ git -C "$plain_repo" rebase origin/main
 git -C "$plain_repo" push
 python3 -m egit.egit write -p plain
 
-python3 -m egit.egit open -p copy </dev/null
+python3 -m egit.egit open copy </dev/null
 diff -s "$plain_repo/f0" "$copy_repo/f0"
 diff -s "$plain_repo/f2" "$copy_repo/f2"
 
@@ -234,7 +234,7 @@ def setup_controlling_tty():
 
 master_fd, slave_fd = pty.openpty()
 proc = subprocess.Popen(
-    ["python3", "-m", "egit.egit", "open", "-p", "plain"],
+    ["python3", "-m", "egit.egit", "open", "plain"],
     stdin=slave_fd,
     stdout=slave_fd,
     stderr=slave_fd,

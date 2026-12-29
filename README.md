@@ -31,7 +31,7 @@ pip install --user .
 
 ```bash
 # 1. Create a new encrypted project (sets it as default and mounts it)
-egit create -p notes user@server.example.com /var/git/notes
+egit create notes user@server.example.com /var/git/notes
 
 # 2. Work inside the decrypted Git repository in RAM ($XDG_RUNTIME_DIR)
 cd "/run/user/$(id -u)/egit/notes/working/repo"
@@ -59,7 +59,7 @@ egit close
 egit open
 
 # On a second machine: clone an existing remote project
-egit bootstrap -p notes user@server.example.com /var/git/notes
+egit bootstrap notes user@server.example.com /var/git/notes
 ```
 
 ### 3. Standalone `locksync` Usage
@@ -244,7 +244,7 @@ If `local_folder` is omitted on `sync`, `edit`, or `save`, `locksync` searches t
 
 ## Part 2: `egit` — Encrypted Git Vault Manager
 
-All `egit` commands accept `-p / --project <name>` (falling back to `"default"` in `~/.config/egit/config.json`), `-f / --force` to override standard local safety checks, and `-ff / --dangerous-force` to override active lock or transaction checks.
+All `egit` commands accept `-f / --force` to override standard local safety checks and `-ff / --dangerous-force` to override active lock or transaction checks. `create` and `bootstrap` take `<project>` as a required first positional argument, `open` accepts `[project]` as an optional positional argument, and the remaining commands accept `-p / --project <name>` (falling back to `"default"` in `~/.config/egit/config.json`).
 
 ### `egit status [--remote]`
 Inspects local mount, lock, and Git states without touching the network by default.
@@ -255,9 +255,9 @@ Inspects local mount, lock, and Git states without touching the network by defau
   * `GIT`: When `working` is mounted, inspects `working/repo` and reports `Clean`, `Uncommitted`, `Unpushed`, `Behind`, or `Diverged` (`-` when `working` is unmounted)
 * **With `--remote`:** Connects via SSH (requires `working` to be mounted so `egit.json` is readable) to inspect `<remote_path>/lock/info.txt` and runs `rsync -acni --no-perms -s --delete` between `<remote_host>:<remote_path>/data/` and local `staging/data/` to detect ciphertext drift.
 
-### `egit create -p <project>`
+### `egit create <project> [remote_host] [remote_path]`
 Initializes a brand-new encrypted project from scratch and leaves it open.
-1. Prompts for `remote_host`, `remote_path`, and your project passphrase (asking twice to confirm they match), caches the passphrase in the kernel keyring (`keyctl padd user "egit:<project>" @u`), and registers the project in `~/.config/egit/config.json`.
+1. Prompts for `remote_host` and `remote_path` (if not supplied on the command line) and your project passphrase (asking twice to confirm they match), caches the passphrase in the kernel keyring (`keyctl padd user "egit:<project>" @u`), and registers the project in `~/.config/egit/config.json`.
 2. Initializes `working/` ciphertext with `gocryptfs -init` using the cached passphrase and mounts it R/W at `/run/user/$UID/egit/<project>/working`.
 3. Writes `egit.json` inside `working/`, initializes `working/repo/` with `git init`, and creates the initial commit.
 4. Uses `LockSync.create()` and `LockSync.edit()` on `staging/` to initialize `<remote_path>/data`, acquire the remote `"read-write"` lock (`staging/EDITING`), and make `staging/data/` writable.
@@ -265,16 +265,16 @@ Initializes a brand-new encrypted project from scratch and leaves it open.
 6. Finishes via the `write` workflow: unmounts `staging` R/W (flushing FUSE caches), runs `LockSync.save()` (uploading `staging/data/` ciphertext to `<remote_path>/data/`, releasing the remote lock, setting `staging/data/` `a-w`, and clearing `staging/EDITING`), and remounts `staging` Read-Only (`-ro`).
 7. If run interactively from a terminal, launches a new interactive `bash` shell in `working/repo/` and automatically attempts `egit close` when that shell exits.
 
-### `egit bootstrap -p <project>`
+### `egit bootstrap <project> [remote_host] [remote_path]`
 Sets up an existing remote project on a second machine.
-1. Prompts for `remote_host`, `remote_path`, and the project's passphrase, caching it in the kernel keyring (`keyctl padd user "egit:<project>" @u`).
+1. Prompts for `remote_host` and `remote_path` (if not supplied on the command line) and the project's passphrase, caching it in the kernel keyring (`keyctl padd user "egit:<project>" @u`).
 2. Registers the project in `~/.config/egit/config.json`.
 3. Runs `LockSync.add()` on `staging/` to acquire a temporary `"read-only"` lock, `rsync` `<remote_path>/data/` down into `staging/data/`, release the remote lock, and set `staging/data/` `a-w`.
 4. Initializes a machine-local `working/` `gocryptfs` vault using the cached passphrase, mounts it R/W, and writes `egit.json`.
 5. Mounts `staging/data/` Read-Only (`-ro`) at `/run/user/$UID/egit/<project>/staging` using the cached passphrase and clones it into `working/repo/`.
 6. If run interactively from a terminal, launches a new interactive `bash` shell in `working/repo/` and automatically attempts `egit close` when that shell exits.
 
-### `egit open` & `egit fetch`
+### `egit open [project]` & `egit fetch`
 Starts a working session and pulls (`open`) or fetches (`fetch`) upstream updates.
 1. Prompts for your project passphrase (if not already present in the kernel keyring), caches it as `egit:<project>` via `keyctl`, and mounts `working/` R/W if not already mounted.
 2. Verifies `staging/` has no active `EDITING` or `SYNCING` lock state (halts unless `-ff / --dangerous-force` is passed).
