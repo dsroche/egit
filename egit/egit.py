@@ -3,9 +3,12 @@ import os
 import sys
 import json
 import argparse
+import shlex
 from pathlib import Path
-from typing import TypedDict, cast
+from typing import Any, TypedDict, cast
 import subprocess
+
+from .locksync import LocalFolderManager, LocalState
 
 # ==========================================
 # 0. Type Definitions (mypy --strict)
@@ -20,12 +23,13 @@ class GlobalConfig(TypedDict):
 class LocalConfig(TypedDict):
     remote_host: str
     remote_path: str
-    staging_keyfile: str
 
 class ProjectPaths(TypedDict):
     working_cipher: Path
+    staging_locksync: Path
     staging_cipher: Path
     working_plain: Path
+    working_repo: Path
     staging_plain: Path
     local_config: Path
 
@@ -87,11 +91,24 @@ def get_project_paths(project_name: str, config_data: GlobalConfig) -> ProjectPa
 
     return {
         "working_cipher": base_cipher / "working",
-        "staging_cipher": base_cipher / "staging",
+        "staging_locksync": base_cipher / "staging",
+        "staging_cipher": base_cipher / "staging" / "data",
         "working_plain": base_plain / "working",
+        "working_repo": base_plain / "working" / "repo",
         "staging_plain": base_plain / "staging",
-        "local_config": base_plain / "working" / ".egit.json"
+        "local_config": base_plain / "working" / "egit.json",
     }
+
+def load_local_config(config_path: Path) -> LocalConfig:
+    if not config_path.exists():
+        print(f"Error: Local config '{config_path}' not found.", file=sys.stderr)
+        sys.exit(1)
+    try:
+        with open(config_path, "r") as f:
+            return cast(LocalConfig, json.load(f))
+    except json.JSONDecodeError:
+        print(f"Error: {config_path} is corrupted or not valid JSON.", file=sys.stderr)
+        sys.exit(1)
 
 def resolve_single_project(args: EgitArgs, config: GlobalConfig) -> tuple[str, ProjectPaths]:
     """Helper to resolve the target project for commands that require exactly one."""
@@ -117,21 +134,21 @@ def handle_status(args: EgitArgs, config: GlobalConfig) -> None:
     else:
         target_projects = [args.project]
 
-    print(f"{'PROJECT':<20} {'WORKING':<15} {'STAGING':<15} {'STATE'}")
-    print("-" * 65)
+    print(f"{'PROJECT':<18} {'WORKING':<15} {'STAGING':<15} {'LOCK':<10} {'GIT'}")
+    print("-" * 78)
 
     for p in target_projects:
         paths: ProjectPaths = get_project_paths(p, config)
 
         working_status: str = get_mount_state(paths["working_plain"])
         staging_status: str = get_mount_state(paths["staging_plain"])
+        lock_state: str = get_lock_state(paths)
 
-        # We can only know the dirty state if Working is decrypted and mounted
-        dirty_state: str = "UNKNOWN"
+        git_state: str = "-"
         if working_status != "Unmounted":
-            dirty_state = "DIRTY" if is_dirty(paths) else "CLEAN"
+            git_state = get_git_state(paths["working_repo"])
 
-        print(f"{p:<20} {working_status:<15} {staging_status:<15} {dirty_state}")
+        print(f"{p:<18} {working_status:<15} {staging_status:<15} {lock_state:<10} {git_state}")
 
         if args.remote:
             check_remote_status(paths)
@@ -174,9 +191,47 @@ def get_mount_state(mount_point: Path) -> str:
 
     return "Mounted (???)"
 
-def is_dirty(paths: ProjectPaths) -> bool:
-    """Checks for the existence of the DIRTY_STAGING flag."""
-    return (paths["working_plain"] / "DIRTY_STAGING").exists()
+def get_lock_state(paths: ProjectPaths) -> str:
+    """Reads the locksync state (NONE, SYNCING, EDITING) from the staging directory."""
+    mgr = LocalFolderManager(paths["staging_locksync"])
+    state: LocalState = mgr.get_current_state()
+    return str(state)
+
+def get_git_state(repo_path: Path) -> str:
+    """Inspects working/repo for uncommitted changes and ahead/behind status."""
+    if not (repo_path / ".git").exists():
+        return "No repo"
+
+    try:
+        res = subprocess.run(
+            ["git", "-C", str(repo_path), "status", "--porcelain=v1", "--branch"],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+    except subprocess.CalledProcessError:
+        return "Error"
+
+    lines: list[str] = res.stdout.splitlines()
+    branch_line: str = lines[0] if lines else ""
+    file_lines: list[str] = lines[1:]
+
+    states: list[str] = []
+    if file_lines:
+        states.append("Uncommitted")
+
+    has_ahead: bool = "ahead " in branch_line
+    has_behind: bool = "behind " in branch_line
+    if has_ahead and has_behind:
+        states.append("Diverged")
+    elif has_ahead:
+        states.append("Unpushed")
+    elif has_behind:
+        states.append("Behind")
+
+    if not states:
+        return "Clean"
+    return ", ".join(states)
 
 def check_remote_status(paths: ProjectPaths) -> None:
     """Helper to check remote lock and rsync drift (Requires Working to be mounted)."""
@@ -192,16 +247,27 @@ def check_remote_status(paths: ProjectPaths) -> None:
 
     remote_host: str = local_config["remote_host"]
     remote_path: str = local_config["remote_path"]
-    lock_path: str = f"{remote_path}/lock"
-    staging_remote: str = f"{remote_path}/staging/"
+    lock_info_path: str = f"{remote_path}/lock/info.txt"
+    staging_remote: str = f"{remote_path}/data/"
 
     # --- Check SSH Lock ---
     print("  └─ Checking server lock... ", end="", flush=True)
-    lock_cmd: list[str] = ["ssh", "-o", "BatchMode=yes", remote_host, f"cat {lock_path}/info 2>/dev/null"]
+    lock_cmd: list[str] = [
+        "ssh", "-o", "BatchMode=yes", remote_host,
+        f"cat {shlex.quote(lock_info_path)} 2>/dev/null"
+    ]
     try:
         result = subprocess.run(lock_cmd, capture_output=True, text=True, timeout=10)
-        if result.returncode == 0 and result.stdout.strip():
-            print(f"LOCKED -> {result.stdout.strip()}")
+        raw_info: str = result.stdout.strip()
+        if result.returncode == 0 and raw_info:
+            try:
+                info: dict[str, Any] = json.loads(raw_info)
+                ltype = info.get("lock_type", "unknown")
+                host = info.get("hostname", "unknown")
+                ts = info.get("timestamp", "unknown")
+                print(f"LOCKED ({ltype} by {host} at {ts})")
+            except json.JSONDecodeError:
+                print(f"LOCKED -> {raw_info}")
         else:
             print("UNLOCKED")
     except subprocess.TimeoutExpired:
@@ -211,19 +277,22 @@ def check_remote_status(paths: ProjectPaths) -> None:
 
     # --- Check Ciphertext Drift ---
     print("  └─ Checking upstream drift... ", end="", flush=True)
-    # Using -ani: archive, dry-run, itemize-changes
+    # Using -ani -s: archive, dry-run, itemize-changes, protect-args
     rsync_cmd: list[str] = [
-        "rsync", "-ani", "--delete",
+        "rsync", "-ani", "-s", "--delete",
         f"{remote_host}:{staging_remote}",
         str(paths["staging_cipher"]) + "/"
     ]
     try:
         rsync_result = subprocess.run(rsync_cmd, capture_output=True, text=True, timeout=15)
         if rsync_result.returncode == 0:
-            # Filter out empty lines and non-file noise
-            changes: list[str] = [line for line in rsync_result.stdout.splitlines() if line.strip()]
+            # Filter out empty lines and directory-only timestamp noise (.d..t......)
+            changes: list[str] = [
+                line for line in rsync_result.stdout.splitlines()
+                if line.strip() and not line.startswith(".d..t")
+            ]
             if changes:
-                print(f"DRIFT DETECTED ({len(changes)} files differ)")
+                print(f"DRIFT DETECTED ({len(changes)} items differ)")
             else:
                 print("IN SYNC")
         else:

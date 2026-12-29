@@ -174,12 +174,13 @@ If `local_folder` is omitted on `sync`, `edit`, or `save`, `locksync` searches t
 All `egit` commands accept `-p / --project <name>` (falling back to `"default"` in `~/.config/egit/config.json`), `-f / --force` to override standard local safety checks, and `-ff / --dangerous-force` to override active lock or transaction checks.
 
 ### `egit status [--remote]`
-Inspects local mount and lock states without touching the network by default.
-* **Without `-p`:** Displays a table of all configured projects showing:
+Inspects local mount, lock, and Git states without touching the network by default.
+* **Without `--remote`:** Displays a table of all configured projects (or the single project specified with `-p`) showing:
   * `WORKING`: `Unmounted`, `Mounted (R/W)`, or `Mounted (RO)`
   * `STAGING`: `Unmounted`, `Mounted (RO)`, or `Mounted (R/W)`
-  * `STATE`: `CLEAN` (`NONE`), `DIRTY` (`staging/EDITING` or `staging/SYNCING` exists), or `UNKNOWN`
-* **With `--remote`:** Connects via SSH (requires `working` to be mounted so `egit.json` is readable) to inspect `<remote_path>/lock/info.txt` and runs `rsync -ani --delete` between `<remote_host>:<remote_path>/data/` and local `staging/data/` to detect ciphertext drift.
+  * `LOCK`: `NONE`, `SYNCING`, or `EDITING` (read directly from `staging/` on disk, so it is always visible even when `working` is unmounted)
+  * `GIT`: When `working` is mounted, inspects `working/repo` and reports `Clean`, `Uncommitted`, `Unpushed`, `Behind`, or `Diverged` (`-` when `working` is unmounted)
+* **With `--remote`:** Connects via SSH (requires `working` to be mounted so `egit.json` is readable) to inspect `<remote_path>/lock/info.txt` and runs `rsync -ani -s --delete` between `<remote_host>:<remote_path>/data/` and local `staging/data/` to detect ciphertext drift.
 
 ### `egit create -p <project>`
 Initializes a brand-new encrypted project from scratch and leaves it open.

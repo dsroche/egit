@@ -11,10 +11,10 @@
 - [x] Require `-f / --force` to close when `working/repo` has uncommitted or unpushed Git changes.
 - [x] Require `-ff / --dangerous-force` to close (or open/break locks) when `staging` has an active `locksync` lock (`EDITING` / `SYNCING`) or is mounted R/W.
 
-## 4. `egit status` Refinements
-- [ ] Read `locksync` state (`NONE`, `SYNCING`, `EDITING`) directly from `staging/` on disk (which does not require `working` to be mounted).
-- [ ] When `working` is mounted, also check and display Git status for `working/repo` (clean, uncommitted changes, unpushed commits).
-- [ ] Update `check_remote_status` (`--remote`) to match `locksync`'s remote layout (`<remote_path>/lock/info.txt` and `<remote_path>/data/`).
+## 4. `egit status` Refinements [DONE]
+- [x] Read `locksync` state (`NONE`, `SYNCING`, `EDITING`) directly from `staging/` on disk (which does not require `working` to be mounted).
+- [x] When `working` is mounted, also check and display Git status for `working/repo` (clean, uncommitted changes, unpushed commits).
+- [x] Update `check_remote_status` (`--remote`) to match `locksync`'s remote layout (`<remote_path>/lock/info.txt` and `<remote_path>/data/`).
 
 ## 5. `locksync` Fixes & Simplifications
 - [ ] Fix typo in `RemoteClient.initialize_remote(force=True)`: `p` -> `mkdir -p`.
