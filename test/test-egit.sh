@@ -282,7 +282,7 @@ while True:
         os.write(master_fd, (passphrase + "\n").encode())
         sent_pass = True
     if not sent_cmds and "Launching interactive bash shell" in text:
-        os.write(master_fd, b"pwd > \"$HOME/tty_pwd.txt\"\nexit\n")
+        os.write(master_fd, b"printf '%s:%s\\n' \"$PWD\" \"$TMOUT\" > \"$HOME/tty_pwd.txt\"\nexit\n")
         sent_cmds = True
 
 os.close(master_fd)
@@ -292,7 +292,7 @@ if rc != 0:
     sys.exit(rc)
 EOF
 
-[[ "$(cat "$thome/tty_pwd.txt")" == "$plain_repo" ]]
+[[ "$(cat "$thome/tty_pwd.txt")" == "$plain_repo:1200" ]]
 status_out=$(python3 -m egit.egit status -p plain)
 [[ "$status_out" == *"Unmounted"* ]]
 if [[ -e "$XDG_RUNTIME_DIR/egit" ]]; then

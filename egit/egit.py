@@ -10,19 +10,23 @@ import shutil
 import signal
 import socket
 from pathlib import Path
-from typing import Any, TypedDict, cast
+from typing import Any, NotRequired, TypedDict, cast
 import subprocess
 
 from .locksync import LocalFolderManager, LocalState, LockSync, LockSyncError, LockType
+
+DEFAULT_TIMEOUT_MINS: int = 20
 
 # ==========================================
 # 0. Type Definitions (mypy --strict)
 # ==========================================
 class ProjectConfig(TypedDict):
     ciphertext_dir: str
+    timeout: NotRequired[int | float | None]
 
 class GlobalConfig(TypedDict):
     default: str | None
+    timeout: NotRequired[int | float | None]
     projects: dict[str, ProjectConfig]
 
 class LocalConfig(TypedDict):
@@ -42,6 +46,7 @@ class EgitArgs(argparse.Namespace):
     project: str | None = None
     force: bool = False
     dangerous_force: bool = False
+    timeout: float | None = None
     command: str = ""
     remote: bool = False
     local: bool = False
@@ -190,6 +195,28 @@ def resolve_single_project(
     paths: ProjectPaths = get_project_paths(project_name, config)
     return project_name, paths
 
+def resolve_timeout_seconds(
+    args: EgitArgs, config: GlobalConfig, project_name: str
+) -> int | None:
+    """Resolves the interactive bash idle timeout in seconds (or None if disabled)."""
+    timeout_mins: int | float | None = args.timeout
+    if timeout_mins is None:
+        proj_cfg: ProjectConfig | None = config.get("projects", {}).get(project_name)
+        if proj_cfg is not None and "timeout" in proj_cfg:
+            timeout_mins = proj_cfg["timeout"]
+    if timeout_mins is None and "timeout" in config:
+        timeout_mins = config["timeout"]
+    if timeout_mins is None:
+        timeout_mins = DEFAULT_TIMEOUT_MINS
+
+    if isinstance(timeout_mins, bool) or not isinstance(timeout_mins, (int, float)):
+        raise EgitError("Invalid timeout configuration: timeout must be a number of minutes.")
+    if timeout_mins < 0:
+        raise EgitError("Timeout must be a non-negative number of minutes (use 0 for no timeout).")
+    if timeout_mins == 0:
+        return None
+    return max(1, round(timeout_mins * 60))
+
 # ==========================================
 # 3. Command Handlers
 # ==========================================
@@ -224,6 +251,9 @@ def handle_status(args: EgitArgs, config: GlobalConfig) -> None:
             check_remote_status(paths)
 
 def handle_create(args: EgitArgs, config: GlobalConfig) -> None:
+    timeout_seconds: int | None = resolve_timeout_seconds(
+        args, config, (args.project or "").strip()
+    )
     # 1. Prompt for inputs, cache passphrase in kernel keyring, and register project in config.json
     project_name, remote_host, remote_path, passphrase = resolve_init_inputs(
         args, config, confirm_passphrase=True
@@ -290,9 +320,12 @@ def handle_create(args: EgitArgs, config: GlobalConfig) -> None:
         raise
 
     print(f"Project '{project_name}' created and open.")
-    launch_interactive_shell(project_name, paths)
+    launch_interactive_shell(project_name, paths, timeout_seconds=timeout_seconds)
 
 def handle_bootstrap(args: EgitArgs, config: GlobalConfig) -> None:
+    timeout_seconds: int | None = resolve_timeout_seconds(
+        args, config, (args.project or "").strip()
+    )
     # 1. Prompt for inputs and cache passphrase in kernel keyring
     project_name, remote_host, remote_path, passphrase = resolve_init_inputs(args, config)
 
@@ -345,9 +378,21 @@ def handle_bootstrap(args: EgitArgs, config: GlobalConfig) -> None:
         raise
 
     print(f"Project '{project_name}' bootstrapped and open.")
-    launch_interactive_shell(project_name, paths)
+    launch_interactive_shell(project_name, paths, timeout_seconds=timeout_seconds)
 
-def handle_open(args: EgitArgs, project_name: str, paths: ProjectPaths, *, merge: bool = True) -> None:
+def handle_open(
+    args: EgitArgs,
+    project_name: str,
+    paths: ProjectPaths,
+    config: GlobalConfig | None = None,
+    *,
+    merge: bool = True,
+) -> None:
+    timeout_seconds: int | None = None
+    if merge:
+        effective_config: GlobalConfig = config if config is not None else {"default": None, "projects": {}}
+        timeout_seconds = resolve_timeout_seconds(args, effective_config, project_name)
+
     # 1. Ensure passphrase is in keyring and mount working/ R/W if not already mounted
     key_id, newly_cached = ensure_passphrase_in_keyring(project_name)
     try:
@@ -386,12 +431,12 @@ def handle_open(args: EgitArgs, project_name: str, paths: ProjectPaths, *, merge
             print(f"Project '{project_name}' is open (local only).")
         else:
             print(f"Project '{project_name}' is open.")
-        launch_interactive_shell(project_name, paths)
+        launch_interactive_shell(project_name, paths, timeout_seconds=timeout_seconds)
     else:
         print(f"Fetched latest changes for '{project_name}'.")
 
-def handle_fetch(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
-    handle_open(args, project_name, paths, merge=False)
+def handle_fetch(args: EgitArgs, project_name: str, paths: ProjectPaths, config: GlobalConfig | None = None) -> None:
+    handle_open(args, project_name, paths, config, merge=False)
 
 def handle_close(args: EgitArgs, project_name: str, paths: ProjectPaths) -> None:
     # 1a. Check for active transaction on staging (requires -ff / --dangerous-force)
@@ -763,13 +808,23 @@ def cleanup_all_empty_mount_dirs() -> None:
             remove_empty_dir(project_dir)
     remove_empty_dir(RUN_DIR)
 
-def launch_interactive_shell(project_name: str, paths: ProjectPaths) -> None:
+def launch_interactive_shell(
+    project_name: str,
+    paths: ProjectPaths,
+    *,
+    timeout_seconds: int | None = DEFAULT_TIMEOUT_MINS * 60,
+) -> None:
     """If running in a terminal, launches an interactive bash shell in working/repo and closes on exit."""
     if not (sys.stdin.isatty() and sys.stdout.isatty()):
         return
     repo_path: Path = paths["working_repo"]
+    env: dict[str, str] = os.environ.copy()
+    if timeout_seconds is not None and timeout_seconds > 0:
+        env["TMOUT"] = str(timeout_seconds)
+    else:
+        env.pop("TMOUT", None)
     print(f"Launching interactive bash shell in '{repo_path}' (exit shell to close)...")
-    proc = subprocess.Popen(["bash", "-i"], cwd=repo_path)
+    proc = subprocess.Popen(["bash", "-i"], cwd=repo_path, env=env)
     old_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         proc.wait()
@@ -1168,6 +1223,10 @@ def main() -> None:
         "-ff", "--dangerous-force", dest="dangerous_force", action="store_true", default=argparse.SUPPRESS,
         help="Force operation, overriding active lock or transaction checks",
     )
+    common_parser.add_argument(
+        "-t", "--timeout", type=float, default=argparse.SUPPRESS,
+        help="Interactive shell idle timeout in minutes (default: 20, 0 for no timeout)",
+    )
 
     project_parser = argparse.ArgumentParser(add_help=False, parents=[common_parser])
     project_parser.add_argument(
@@ -1227,9 +1286,9 @@ def main() -> None:
             guess_cwd: bool = args.command in {"fetch", "push", "dirty", "write"}
             project_name, paths = resolve_single_project(args, config, guess_from_cwd=guess_cwd)
             if args.command == "open":
-                handle_open(args, project_name, paths)
+                handle_open(args, project_name, paths, config)
             elif args.command == "fetch":
-                handle_fetch(args, project_name, paths)
+                handle_fetch(args, project_name, paths, config)
             elif args.command == "close":
                 handle_close(args, project_name, paths)
             elif args.command == "push":
