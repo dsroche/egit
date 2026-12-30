@@ -234,7 +234,12 @@ if [[ -e "$XDG_RUNTIME_DIR/egit" ]]; then
   exit 1
 fi
 
-# 10. Interactive TTY 'egit open' launches bash in working/repo and auto-closes on exit
+# 10. Interactive TTY 'egit open' launches bash in working/repo and auto-closes on idle timeout
+cat >"$thome/.bashrc" <<'EOF'
+set -o ignoreeof
+export IGNOREEOF=10
+EOF
+
 python3 - "$PASS" "$plain_repo" <<'EOF'
 import fcntl
 import os
@@ -253,7 +258,7 @@ def setup_controlling_tty():
 
 master_fd, slave_fd = pty.openpty()
 proc = subprocess.Popen(
-    ["python3", "-m", "egit.egit", "open", "plain"],
+    ["python3", "-m", "egit.egit", "open", "-t", "0.01", "plain"],
     stdin=slave_fd,
     stdout=slave_fd,
     stderr=slave_fd,
@@ -282,7 +287,7 @@ while True:
         os.write(master_fd, (passphrase + "\n").encode())
         sent_pass = True
     if not sent_cmds and "Launching interactive bash shell" in text:
-        os.write(master_fd, b"printf '%s:%s\\n' \"$PWD\" \"$TMOUT\" > \"$HOME/tty_pwd.txt\"\nexit\n")
+        os.write(master_fd, b"printf '%s:%s\\n' \"$PWD\" \"$TMOUT\" > \"$HOME/tty_pwd.txt\"\n")
         sent_cmds = True
 
 os.close(master_fd)
@@ -292,7 +297,7 @@ if rc != 0:
     sys.exit(rc)
 EOF
 
-[[ "$(cat "$thome/tty_pwd.txt")" == "$plain_repo:1200" ]]
+[[ "$(cat "$thome/tty_pwd.txt")" == "$plain_repo:1" ]]
 status_out=$(python3 -m egit.egit status -p plain)
 [[ "$status_out" == *"Unmounted"* ]]
 if [[ -e "$XDG_RUNTIME_DIR/egit" ]]; then

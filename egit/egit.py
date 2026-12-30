@@ -819,12 +819,38 @@ def launch_interactive_shell(
         return
     repo_path: Path = paths["working_repo"]
     env: dict[str, str] = os.environ.copy()
+    rc_lines: list[str] = [
+        "if [ -f /etc/bash.bashrc ]; then . /etc/bash.bashrc; fi",
+        "if [ -f ~/.bashrc ]; then . ~/.bashrc; fi",
+    ]
     if timeout_seconds is not None and timeout_seconds > 0:
         env["TMOUT"] = str(timeout_seconds)
+        rc_lines.extend([
+            "unset IGNOREEOF",
+            "set +o ignoreeof",
+            f"TMOUT={timeout_seconds}",
+        ])
     else:
         env.pop("TMOUT", None)
+        rc_lines.append("unset TMOUT")
+
+    r_fd, w_fd = os.pipe()
+    try:
+        rc_script: str = f"exec {r_fd}<&-\n" + "\n".join(rc_lines) + "\n"
+        os.write(w_fd, rc_script.encode())
+    finally:
+        os.close(w_fd)
+
     print(f"Launching interactive bash shell in '{repo_path}' (exit shell to close)...")
-    proc = subprocess.Popen(["bash", "-i"], cwd=repo_path, env=env)
+    try:
+        proc = subprocess.Popen(
+            ["bash", "--rcfile", f"/dev/fd/{r_fd}", "-i"],
+            cwd=repo_path,
+            env=env,
+            pass_fds=(r_fd,),
+        )
+    finally:
+        os.close(r_fd)
     old_sigint = signal.signal(signal.SIGINT, signal.SIG_IGN)
     try:
         proc.wait()
