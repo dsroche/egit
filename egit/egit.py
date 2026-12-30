@@ -44,6 +44,7 @@ class EgitArgs(argparse.Namespace):
     dangerous_force: bool = False
     command: str = ""
     remote: bool = False
+    local: bool = False
     remote_host: str | None = None
     remote_path: str | None = None
 
@@ -357,28 +358,34 @@ def handle_open(args: EgitArgs, project_name: str, paths: ProjectPaths, *, merge
         if working_state == "Unmounted":
             mount_gocryptfs(paths["working_cipher"], paths["working_plain"], key_id, readonly=False)
 
-        # 2. Verify staging has no active EDITING or SYNCING lock state (unless -ff)
-        verify_no_active_transaction(paths, dangerous_force=args.dangerous_force)
+        if not args.local:
+            # 2. Verify staging has no active EDITING or SYNCING lock state (unless -ff)
+            verify_no_active_transaction(paths, dangerous_force=args.dangerous_force)
 
-        # 3. Unmount staging if mounted, then sync latest ciphertext from remote
-        if os.path.ismount(paths["staging_plain"]):
-            unmount_fuse(paths["staging_plain"])
+            # 3. Unmount staging if mounted, then sync latest ciphertext from remote
+            if os.path.ismount(paths["staging_plain"]):
+                unmount_fuse(paths["staging_plain"])
 
-        local_config: LocalConfig = load_local_config(paths["local_config"])
-        locksync: LockSync = get_locksync(paths, local_config, force=args.dangerous_force)
-        locksync.sync()
+            local_config: LocalConfig = load_local_config(paths["local_config"])
+            locksync: LockSync = get_locksync(paths, local_config, force=args.dangerous_force)
+            locksync.sync()
 
-        # 4. Mount staging/data/ Read-Only (-ro) using cached passphrase
-        mount_gocryptfs(paths["staging_cipher"], paths["staging_plain"], key_id, readonly=True)
+            # 4. Mount staging/data/ Read-Only (-ro) using cached passphrase
+            mount_gocryptfs(paths["staging_cipher"], paths["staging_plain"], key_id, readonly=True)
     except Exception:
         if newly_cached and not os.path.ismount(paths["working_plain"]):
             evict_passphrase(project_name)
         raise
 
     # 5. Fetch upstream refs and (if merge=True) attempt fast-forward merge in working/repo
-    git_fetch_and_ff_merge(paths["working_repo"], merge=merge)
+    if not args.local:
+        git_fetch_and_ff_merge(paths["working_repo"], merge=merge)
+
     if merge:
-        print(f"Project '{project_name}' is open.")
+        if args.local:
+            print(f"Project '{project_name}' is open (local only).")
+        else:
+            print(f"Project '{project_name}' is open.")
         launch_interactive_shell(project_name, paths)
     else:
         print(f"Fetched latest changes for '{project_name}'.")
@@ -1187,6 +1194,10 @@ def main() -> None:
 
     cmd_open = subparsers.add_parser("open", parents=[common_parser], help="Mount vaults and pull changes")
     cmd_open.add_argument("project", nargs="?", default=argparse.SUPPRESS, help="Project name (defaults to default project)")
+    cmd_open.add_argument(
+        "-l", "--local", action="store_true", default=False,
+        help="Open working repository locally without syncing with the remote server",
+    )
 
     subparsers.add_parser("fetch", parents=[project_parser], help="Mount vaults and fetch changes without merging")
     subparsers.add_parser("close", parents=[project_parser], help="Safely unmount vaults")

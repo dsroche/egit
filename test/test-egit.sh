@@ -156,6 +156,14 @@ if [[ -e "$XDG_RUNTIME_DIR/egit/plain/staging" ]]; then
   exit 1
 fi
 
+# Close 'plain' and re-open with -l / --local while remote lock is still held by 'copy'
+python3 -m egit.egit close -p plain
+printf '%s\n' "$PASS" | python3 -m egit.egit open -l plain
+[[ -f "$plain_repo/f0" ]]
+status_out=$(python3 -m egit.egit status -p plain)
+[[ "$status_out" == *"Mounted (R/W)"* ]]
+[[ "$status_out" == *"Unmounted"* ]]
+
 echo "vvvvvvvvvv should give an error (close -f during active EDITING transaction) vvvvvvvvvvvvvvvv"
 if python3 -m egit.egit close -f -p copy; then
   echo "ERROR: close -f should have failed while staging is in EDITING state!"
