@@ -830,6 +830,12 @@ def launch_interactive_shell(
         proc.wait()
     finally:
         signal.signal(signal.SIGINT, old_sigint)
+        # clear the terminal
+        # \033[H  : cursor to home (1,1)
+        # \033[2J : clear visible screen
+        # \033[3J : clear scrollback buffer
+        sys.stdout.write("\033[H\033[2J\033[3J")
+        sys.stdout.flush()
     close_args = EgitArgs(project=project_name, command="close")
     handle_close(close_args, project_name, paths)
 
